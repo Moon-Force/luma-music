@@ -88,7 +88,7 @@ impl TrackAnalysis {
         }
     }
 
-    /// 压缩为每 ~1s 一个 0-9 字符的能量包络串（< 300 字符），供 LLM 一眼看懂高潮起伏。
+    /// 压缩为每 ~1s 一个 0-9 字符的能量包络串（< 300 字符），供兼容调用。
     pub fn energy_digits_1hz(&self) -> String {
         let mut s = String::new();
         for chunk in self.energy_curve.chunks(4) {
@@ -98,6 +98,26 @@ impl TrackAnalysis {
         }
         if s.len() > 280 {
             s.truncate(280);
+        }
+        s
+    }
+
+    /// 紧凑能量包络（固定重采样到最多 `max_buckets` 个 0-9 字符，默认 32 桶 ≈ 11 tokens），
+    /// 大幅削减未缓存动态输入 Token，同时完整保留全曲前奏/副歌/尾奏的能量形态。
+    pub fn energy_digits_compact(&self, max_buckets: usize) -> String {
+        let n = self.energy_curve.len();
+        if n == 0 || max_buckets == 0 {
+            return String::new();
+        }
+        let buckets = n.min(max_buckets);
+        let mut s = String::with_capacity(buckets);
+        for b in 0..buckets {
+            let start = b * n / buckets;
+            let end = ((b + 1) * n / buckets).max(start + 1).min(n);
+            let slice = &self.energy_curve[start..end];
+            let avg = slice.iter().sum::<f32>() / slice.len().max(1) as f32;
+            let d = (avg * 9.0).round().clamp(0.0, 9.0) as u8;
+            s.push((b'0' + d) as char);
         }
         s
     }
@@ -509,5 +529,8 @@ mod tests {
         assert!(ana.beat_confidence > 0.35, "conf={}", ana.beat_confidence);
         assert!(ana.segments.len() >= 2);
         assert!(!ana.energy_digits_1hz().is_empty());
+        let compact = ana.energy_digits_compact(32);
+        assert!(!compact.is_empty() && compact.len() <= 32);
+        assert!(compact.chars().all(|c| c.is_ascii_digit()));
     }
 }

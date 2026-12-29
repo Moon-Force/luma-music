@@ -24,11 +24,11 @@ use luma_core::{
     LyricVisualScene, LyricsDoc, PlayQueue, PrivacyMode, QualityTier, ReplayGainMode,
     ResourceGovernor, SanitizeContext, SceneReconciler, SceneScript, SignalRecording,
     SignalSnapshot, SpringSmoother, SurfaceMode, TokenLedger, TrackAnalysis, TrackEntry,
-    VisualMotif, WasapiMode, CURATED_PALETTES,
+    VisualMotif, WasapiMode, CURATED_PALETTES, PROMPT_VERSION,
 };
 use luma_llm::{
-    check_github_latest_release, generate_album_theme, repair_ndjson_retry,
-    run_local_llama_sidecar, stream_ndjson_direct, CloudDirectorConfig,
+    check_github_latest_release, repair_ndjson_retry, run_local_llama_sidecar,
+    stream_ndjson_direct, CloudDirectorConfig,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -2468,10 +2468,12 @@ fn director_worker(
                     });
                 }
 
-                // 2. 查多版本场景缓存
+                // 2. 查多版本场景缓存（按 custom_mood 严格隔离，避免一次性灵感串味污染默认歌词分镜）
                 let lhash = lyrics_content_hash(&raw_lrc);
-                if !force_regenerate && custom_mood.is_none() {
-                    if let Some(sc) = cache.load_best_scene(&track.track_id, &lhash) {
+                if !force_regenerate && track.track_id != "synth-demo" {
+                    if let Some(sc) =
+                        cache.load_best_scene_for_mood(&track.track_id, &lhash, custom_mood.as_deref())
+                    {
                         if !is_prefetch {
                             let _ = tx.send(DirectorMsg::CachedSceneHit { epoch, script: sc });
                         }
@@ -2509,7 +2511,7 @@ fn director_worker(
                                     &track.track_id,
                                     &lhash,
                                     "local-llama-sidecar",
-                                    2,
+                                    PROMPT_VERSION,
                                     custom_mood,
                                     sc.clone(),
                                 );
@@ -2548,23 +2550,10 @@ fn director_worker(
                     timeout_secs: 25,
                 };
 
-                // 专辑级视觉统一
-                let album_theme: Option<AlbumTheme> = track.album_key().and_then(|akey| {
-                    if let Some(cached) = cache.load_album_theme(&akey) {
-                        Some(cached)
-                    } else if let Ok(gen) = generate_album_theme(
-                        &cloud_cfg,
-                        &akey,
-                        &track.album,
-                        &track.artist,
-                        track.genre.as_deref().unwrap_or("Unknown"),
-                    ) {
-                        cache.save_album_theme(&gen);
-                        Some(gen)
-                    } else {
-                        None
-                    }
-                });
+                // 专辑级视觉统一（零额外阻塞 LLM 请求：仅读本地专辑缓存，首曲流式完成后顺手派生并持久化）
+                let album_key = track.album_key();
+                let album_theme: Option<AlbumTheme> =
+                    album_key.as_deref().and_then(|akey| cache.load_album_theme(akey));
 
                 let feedback = cache.summarize_recent_feedback();
                 let user_prompt = build_dynamic_user_prompt(
@@ -2598,7 +2587,7 @@ fn director_worker(
 
                 match res {
                     Ok(mut stream_res) => {
-                        // 若首轮 0 条合法指令，自动触发一次低温修复重试
+                        // 若首轮 0 条合法指令，自动触发一次低温（0.1）多轮 KV 前缀复用修复重试，并累加双轮 Token 账本
                         if local_rec.report.accepted_ops == 0 {
                             let err_notes = local_rec.report.notes.clone();
                             if let Ok(repaired) = repair_ndjson_retry(
@@ -2615,7 +2604,8 @@ fn director_worker(
                                     }
                                 },
                             ) {
-                                stream_res = repaired;
+                                stream_res.usage.accumulate(&repaired.usage);
+                                stream_res.raw_lines = repaired.raw_lines;
                             }
                         }
 
@@ -2626,6 +2616,13 @@ fn director_worker(
                                 stream_res.usage.completion_tokens,
                             );
                             ledger.save(&paths.ledger_file());
+                            // 首曲完成后顺手派生并落盘专辑主题，供同专辑后续曲目共享视觉与前缀缓存
+                            if album_theme.is_none() && custom_mood.is_none() {
+                                if let Some(akey) = album_key {
+                                    let derived = AlbumTheme::from_scene(akey, &local_rec.scene);
+                                    cache.save_album_theme(&derived);
+                                }
+                            }
                             let vis_cnt = local_rec.scene.lyric_visuals.len();
                             let vis_titles: Vec<&str> = local_rec
                                 .scene
@@ -2634,28 +2631,42 @@ fn director_worker(
                                 .map(|v| v.title.as_str())
                                 .collect();
                             println!(
-                                "LUMA_LLM_OK model={} ops={} visuals={} titles={:?} ms={} cached_tok={}",
+                                "LUMA_LLM_OK model={} ops={} visuals={} titles={:?} ms={} prompt_tok={} cached_tok={} hit={:.0}% uncached_tok={} out_tok={}",
                                 config.llm_model,
                                 local_rec.report.accepted_ops,
                                 vis_cnt,
                                 vis_titles,
                                 stream_res.usage.total_ms,
-                                stream_res.usage.cached_tokens
+                                stream_res.usage.prompt_tokens,
+                                stream_res.usage.cached_tokens,
+                                stream_res.usage.cache_hit_pct(),
+                                stream_res.usage.uncached_prompt_tokens(),
+                                stream_res.usage.completion_tokens,
                             );
                             if track.track_id != "synth-demo" {
                                 cache.save_scene_version(
                                     &track.track_id,
                                     &lhash,
                                     &config.llm_model,
-                                    2,
+                                    PROMPT_VERSION,
                                     custom_mood,
                                     local_rec.scene,
                                 );
                             }
-                            let toast = format!(
-                                "{} 实时构图就绪 ({} 场景 · {}ms)",
-                                config.llm_model, vis_cnt, stream_res.usage.total_ms
-                            );
+                            let toast = if stream_res.usage.cached_tokens > 0 {
+                                format!(
+                                    "{} 实时构图就绪 ({} 场景 · {}ms · KV缓存 {:.0}%)",
+                                    config.llm_model,
+                                    vis_cnt,
+                                    stream_res.usage.total_ms,
+                                    stream_res.usage.cache_hit_pct()
+                                )
+                            } else {
+                                format!(
+                                    "{} 实时构图就绪 ({} 场景 · {}ms)",
+                                    config.llm_model, vis_cnt, stream_res.usage.total_ms
+                                )
+                            };
                             let _ = tx.send(DirectorMsg::StreamFinished {
                                 epoch,
                                 ledger: ledger.clone(),

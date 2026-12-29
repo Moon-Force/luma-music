@@ -1071,9 +1071,14 @@ pub fn build_egui_frame(
                         );
                         ui.label(
                             RichText::new(format!(
-                                "Palette: {} | Layout: {:?} | DPI: {:.0}% | Today {} req ({} cached)",
-                                inp.palette.id, inp.scene.theme.stage_layout, ppp * 100.0,
-                                inp.ledger.today_tracks, inp.ledger.total_cached_tokens
+                                "Palette: {} | Layout: {} | DPI: {:.0}% | Today {} req · KV Cache {:.0}% ({}/{} tok)",
+                                inp.palette.id,
+                                inp.scene.theme.stage_layout.as_str(),
+                                ppp * 100.0,
+                                inp.ledger.today_tracks,
+                                inp.ledger.cache_hit_ratio() * 100.0,
+                                inp.ledger.total_cached_tokens,
+                                inp.ledger.total_prompt_tokens,
                             ))
                             .size(12.0)
                             .color(Color32::from_rgb(186, 214, 242)),

@@ -27,7 +27,7 @@ pub use config::{AppConfig, AppPaths, DirectorMode, PrivacyMode, ReplayGainMode,
 pub use cue::{export_m3u8, parse_cue_bytes, parse_m3u8_bytes, CueTrack};
 pub use director::{
     build_dynamic_user_prompt, extract_lyric_imagery_tags, generate_local_rule_scene,
-    SceneScriptLite, STATIC_SYSTEM_PROMPT,
+    SceneScriptLite, PROMPT_VERSION, STATIC_SYSTEM_PROMPT,
 };
 pub use dsp::{
     downmix_to_stereo, estimate_key_from_chroma, replaygain_linear, soft_clip, EnvelopeFollower,

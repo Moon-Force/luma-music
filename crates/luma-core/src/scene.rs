@@ -23,6 +23,17 @@ pub enum StageLayout {
     PoeticVertical,
 }
 
+impl StageLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::GalleryCenter => "gallery_center",
+            Self::EditorialLeft => "editorial_left",
+            Self::MinimalBottom => "minimal_bottom",
+            Self::PoeticVertical => "poetic_vertical",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BlendMode {
@@ -165,6 +176,45 @@ pub struct AlbumTheme {
     pub preferred_bg: String,
     pub preferred_fg: String,
     pub mood: Vec<String>,
+}
+
+impl AlbumTheme {
+    /// 从首曲已通过校验的 `SceneScript` 零额外 LLM 调用派生专辑主题，避免阻塞性额外请求。
+    pub fn from_scene(album_key: String, scene: &SceneScript) -> Self {
+        let preferred_bg = scene
+            .base_layers
+            .iter()
+            .find(|l| l.id == "bg")
+            .or_else(|| scene.base_layers.first())
+            .map(|l| l.layer_type.clone())
+            .unwrap_or_else(|| "aurora_field".to_string());
+        let preferred_fg = scene
+            .base_layers
+            .iter()
+            .find(|l| l.id == "main")
+            .or_else(|| scene.base_layers.get(1))
+            .map(|l| l.layer_type.clone())
+            .unwrap_or_else(|| "halo_ring".to_string());
+        let mut mood: Vec<String> = scene
+            .theme
+            .mood
+            .iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .take(3)
+            .collect();
+        mood.sort();
+        mood.dedup();
+        Self {
+            album_key,
+            surface_mode: scene.theme.surface_mode,
+            palette_id: scene.theme.palette.id.clone(),
+            stage_layout: scene.theme.stage_layout,
+            preferred_bg,
+            preferred_fg,
+            mood,
+        }
+    }
 }
 
 /// 流式 NDJSON 单行指令（与 DeepSeek Flash 输出一一对应）。

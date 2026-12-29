@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -30,31 +31,133 @@ pub struct StreamUsage {
     pub total_ms: u64,
 }
 
+impl StreamUsage {
+    pub fn uncached_prompt_tokens(&self) -> u64 {
+        self.prompt_tokens.saturating_sub(self.cached_tokens)
+    }
+
+    pub fn cache_hit_pct(&self) -> f32 {
+        if self.prompt_tokens == 0 {
+            0.0
+        } else {
+            (self.cached_tokens as f32 / self.prompt_tokens as f32 * 100.0).clamp(0.0, 100.0)
+        }
+    }
+
+    /// 累加修复重试等多次请求消耗，避免成本账本漏算首轮 Token。
+    pub fn accumulate(&mut self, other: &StreamUsage) {
+        self.prompt_tokens += other.prompt_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.completion_tokens += other.completion_tokens;
+        if self.ttfb_ms == 0 {
+            self.ttfb_ms = other.ttfb_ms;
+        }
+        self.total_ms += other.total_ms;
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn system(content: impl Into<String>) -> Self {
+        Self {
+            role: "system".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn user(content: impl Into<String>) -> Self {
+        Self {
+            role: "user".to_string(),
+            content: content.into(),
+        }
+    }
+
+    pub fn assistant(content: impl Into<String>) -> Self {
+        Self {
+            role: "assistant".to_string(),
+            content: content.into(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct StreamResult {
     pub usage: StreamUsage,
     pub raw_lines: Vec<String>,
 }
 
-fn build_agent(timeout_secs: u64) -> ureq::Agent {
-    let builder = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(timeout_secs.max(5))))
-        .http_status_as_error(false);
-    #[cfg(windows)]
-    let builder = builder.tls_config(
-        ureq::tls::TlsConfig::builder()
-            .provider(ureq::tls::TlsProvider::NativeTls)
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-            .build(),
-    );
-    ureq::Agent::new_with_config(builder.build())
+/// 进程级复用的 HTTP Keep-Alive / TLS 连接池，避免每首歌重新握手增加 TTFB。
+fn shared_http_agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| {
+        let builder = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(30)))
+            .http_status_as_error(false);
+        #[cfg(windows)]
+        let builder = builder.tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::NativeTls)
+                .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+                .build(),
+        );
+        ureq::Agent::new_with_config(builder.build())
+    })
+}
+
+/// 构造多轮 KV-Cache 友好的修复对话消息：
+/// 完整保留第 1 轮 `[system, user, assistant]` 字节级前缀，避免把报错和旧输出塞回第 1 轮 `user` 导致整段前缀失效。
+pub fn build_repair_messages(
+    user_prompt: &str,
+    bad_output: &[String],
+    error_notes: &[String],
+) -> Vec<ChatMessage> {
+    let prev_assistant = if bad_output.is_empty() {
+        "(no valid NDJSON lines emitted)".to_string()
+    } else {
+        bad_output.join("\n")
+    };
+    let err_summary = if error_notes.is_empty() {
+        "No valid NDJSON ops were accepted.".to_string()
+    } else {
+        error_notes.join("\n")
+    };
+    vec![
+        ChatMessage::system(STATIC_SYSTEM_PROMPT),
+        ChatMessage::user(user_prompt),
+        ChatMessage::assistant(prev_assistant),
+        ChatMessage::user(format!(
+            "Validation errors:\n{err_summary}\nFix ONLY the errors and output clean valid NDJSON lines now."
+        )),
+    ]
 }
 
 /// 流式调用 OpenAI 兼容接口（如 DeepSeek `deepseek-flash`），按 NDJSON 行实时回调 `on_line`，
-/// 实现 <1s 首包视觉生效；内置 429 `Retry-After` 退避。
+/// 实现 <1s 首包视觉生效；内置 HTTP Keep-Alive 复用与 429 `Retry-After` 退避。
 pub fn stream_ndjson_direct<F>(
     cfg: &CloudDirectorConfig,
     user_prompt: &str,
+    on_line: F,
+) -> Result<StreamResult, String>
+where
+    F: FnMut(&str),
+{
+    let messages = [
+        ChatMessage::system(STATIC_SYSTEM_PROMPT),
+        ChatMessage::user(user_prompt),
+    ];
+    stream_ndjson_messages(cfg, &messages, 0.65, on_line)
+}
+
+/// 底层多轮消息流式调用，支持自定义 `temperature`（用于低温 0.1 修复重试）并完整复用前缀 KV Cache。
+pub fn stream_ndjson_messages<F>(
+    cfg: &CloudDirectorConfig,
+    messages: &[ChatMessage],
+    temperature: f32,
     mut on_line: F,
 ) -> Result<StreamResult, String>
 where
@@ -68,12 +171,9 @@ where
         "model": cfg.model,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "temperature": 0.65,
+        "temperature": temperature,
         "max_tokens": 4096,
-        "messages": [
-            { "role": "system", "content": STATIC_SYSTEM_PROMPT },
-            { "role": "user", "content": user_prompt }
-        ]
+        "messages": messages,
     });
     if cfg.disable_thinking {
         if let Some(obj) = body.as_object_mut() {
@@ -81,7 +181,8 @@ where
         }
     }
 
-    let agent = build_agent(cfg.timeout_secs);
+    let agent = shared_http_agent();
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(5));
     let t_start = Instant::now();
 
     // 支持 HTTP 429 Retry-After 退避（最多重试 1 次，单次退避上限 4s）
@@ -89,6 +190,9 @@ where
     for attempt in 0..2 {
         let resp = agent
             .post(&url)
+            .config()
+            .timeout_global(Some(timeout))
+            .build()
             .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
             .header("Content-Type", "application/json")
             .header("Accept", "text/event-stream")
@@ -205,25 +309,22 @@ where
     Ok(StreamResult { usage, raw_lines })
 }
 
-/// 校验失败时的低温（0.1）修复重试：把 Sanitizer 报错回传让模型仅修正错误行。
+/// 校验失败时的低温（0.1）多轮修复重试：
+/// 以 `[system, user, assistant(bad_output), user(errors)]` 追加，完整复用首轮 KV 前缀缓存。
 pub fn repair_ndjson_retry<F>(
     cfg: &CloudDirectorConfig,
     user_prompt: &str,
     bad_output: &[String],
     error_notes: &[String],
-    mut on_line: F,
+    on_line: F,
 ) -> Result<StreamResult, String>
 where
     F: FnMut(&str),
 {
-    let repair_prompt = format!(
-        "{user_prompt}\n\nYour previous NDJSON had validation errors:\n{}\nPrevious lines:\n{}\nFix ONLY the errors and output clean valid NDJSON lines now.",
-        error_notes.join("\n"),
-        bad_output.join("\n")
-    );
+    let messages = build_repair_messages(user_prompt, bad_output, error_notes);
     let mut low_temp = cfg.clone();
     low_temp.timeout_secs = cfg.timeout_secs.min(12);
-    stream_ndjson_direct(&low_temp, &repair_prompt, |line| on_line(line))
+    stream_ndjson_messages(&low_temp, &messages, 0.1, on_line)
 }
 
 /// 为整张专辑生成统一的 `AlbumTheme`（单次小请求约 200-300 token）。
@@ -260,9 +361,12 @@ pub fn generate_album_theme(
         }
     }
 
-    let agent = build_agent(cfg.timeout_secs.min(10));
+    let agent = shared_http_agent();
     let resp = agent
         .post(&url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(cfg.timeout_secs.clamp(5, 10))))
+        .build()
         .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
         .header("Content-Type", "application/json")
         .send_json(&body)
@@ -376,12 +480,18 @@ pub fn run_local_llama_sidecar(
     let child = cmd.spawn().map_err(|e| format!("拉起 llama-server 失败: {e}"))?;
     let _guard = ChildKillGuard(child);
 
-    let agent = build_agent(15);
+    let agent = shared_http_agent();
     let health_url = format!("http://127.0.0.1:{port}/health");
     let deadline = Instant::now() + Duration::from_secs(12);
     let mut ready = false;
     while Instant::now() < deadline {
-        if let Ok(r) = agent.get(&health_url).call() {
+        if let Ok(r) = agent
+            .get(&health_url)
+            .config()
+            .timeout_global(Some(Duration::from_secs(2)))
+            .build()
+            .call()
+        {
             if r.status().as_u16() == 200 {
                 ready = true;
                 break;
@@ -417,6 +527,9 @@ pub fn run_local_llama_sidecar(
 
     let resp = agent
         .post(&chat_url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(20)))
+        .build()
         .header("Content-Type", "application/json")
         .send_json(&body)
         .map_err(|e| format!("本地模型推理请求失败: {e}"))?;
@@ -446,9 +559,12 @@ pub struct ReleaseInfo {
 
 /// 手动触发检查更新（绝不后台静默驻留请求）。
 pub fn check_github_latest_release(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
-    let agent = build_agent(8);
+    let agent = shared_http_agent();
     let resp = agent
         .get("https://api.github.com/repos/Moon-Force/luma-music/releases/latest")
+        .config()
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
         .header("User-Agent", "LumaMusic-Updater")
         .header("Accept", "application/vnd.github+json")
         .call()
@@ -509,6 +625,47 @@ mod tests {
         let script = lite.into_scene_script(&ana);
         assert_eq!(script.base_layers[0].layer_type, "ink_bleed");
         assert_eq!(script.base_layers[1].layer_type, "silk_ribbon");
+    }
+
+    #[test]
+    fn repair_messages_preserve_turn1_kv_prefix_and_usage_accumulates() {
+        let user_prompt = "=== TRACK DATA ===\nTitle: 晴天\n=== OUTPUT NDJSON LINES NOW ===";
+        let bad = vec!["{\"op\":\"bad\"}".to_string()];
+        let errs = vec!["unknown op".to_string()];
+        let msgs = build_repair_messages(user_prompt, &bad, &errs);
+        assert_eq!(msgs.len(), 4);
+        assert_eq!(msgs[0].role, "system");
+        assert_eq!(msgs[0].content, STATIC_SYSTEM_PROMPT);
+        assert_eq!(msgs[1].role, "user");
+        assert_eq!(msgs[1].content, user_prompt);
+        assert_eq!(msgs[2].role, "assistant");
+        assert_eq!(msgs[2].content, "{\"op\":\"bad\"}");
+        assert_eq!(msgs[3].role, "user");
+        assert!(msgs[3].content.contains("unknown op"));
+
+        let mut u1 = StreamUsage {
+            prompt_tokens: 3200,
+            cached_tokens: 2816,
+            completion_tokens: 120,
+            ttfb_ms: 420,
+            total_ms: 1100,
+        };
+        assert_eq!(u1.uncached_prompt_tokens(), 384);
+        assert!((u1.cache_hit_pct() - 88.0).abs() < 0.05);
+
+        let u2 = StreamUsage {
+            prompt_tokens: 3350,
+            cached_tokens: 3264,
+            completion_tokens: 450,
+            ttfb_ms: 350,
+            total_ms: 1400,
+        };
+        u1.accumulate(&u2);
+        assert_eq!(u1.prompt_tokens, 6550);
+        assert_eq!(u1.cached_tokens, 6080);
+        assert_eq!(u1.completion_tokens, 570);
+        assert_eq!(u1.ttfb_ms, 420);
+        assert_eq!(u1.total_ms, 2500);
     }
 
     #[test]
@@ -720,12 +877,16 @@ mod tests {
                 .map(|v| format!("L{}-{}「{}」({}el)", v.from_line, v.to_line, v.title, v.elements.len()))
                 .collect();
             println!(
-                "[BENCH] 《{title}》({artist}) | lines={} | scenes={} | coverage={cov_pct:.0}% | ttfb={}ms | total={}ms | cache={} | storyboard={storyboard:?}",
+                "[BENCH] 《{title}》({artist}) | lines={} | scenes={} | coverage={cov_pct:.0}% | ttfb={}ms | total={}ms | prompt={} | cached={} ({:.0}%) | uncached={} | out={} | storyboard={storyboard:?}",
                 clean.len(),
                 rec.scene.lyric_visuals.len(),
                 res.usage.ttfb_ms,
                 res.usage.total_ms,
+                res.usage.prompt_tokens,
                 res.usage.cached_tokens,
+                res.usage.cache_hit_pct(),
+                res.usage.uncached_prompt_tokens(),
+                res.usage.completion_tokens,
             );
             assert!(
                 rec.scene.lyric_visuals.len() >= 3,
@@ -737,5 +898,130 @@ mod tests {
                 "《{title}》歌词覆盖率偏低 ({cov_pct:.0}%)，storyboard={storyboard:?}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "requires DEEPSEEK_API_KEY env var"]
+    fn live_deepseek_kv_cache_efficiency_check() {
+        let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        let cfg = CloudDirectorConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: key,
+            model: "deepseek-flash".into(),
+            disable_thinking: true,
+            timeout_secs: 25,
+        };
+        let raw_lrc = "\
+[00:10.20]故事的小黄花 从出生那年就飘着
+[00:16.40]童年的荡秋千 随记忆一直晃到现在
+[00:24.00]吹着前奏望着天空 我想起花瓣试着掉落
+[00:32.00]为你翘课的那一天 花落的那一天
+[00:40.00]教室的那一间 我怎么看不见
+[00:48.00]消失的下雨天 我好想再淋一遍
+[00:56.00]没想到失去的勇气我还留着
+[01:04.00]刮风这天 我试过握着你手
+[01:12.00]但偏偏 雨渐渐 大到我看你不见
+[01:20.00]还要多久 我才能在你身边
+[01:28.00]等到放晴的那天 也许我会比较好一点
+[01:36.00]从前从前 有个人爱你很久
+[01:44.00]但偏偏 风渐渐 把距离吹得好远
+[01:52.00]好不容易 又能再多爱一天
+[02:00.00]但故事的最后 你好像还是说了拜拜
+";
+        let lyrics = parse_lrc(raw_lrc, 240_000, &[]);
+        let ana = analyze_mono_pcm("kv-test".into(), &vec![0.06; 11025 * 45], 11025, &[]);
+        let track = TrackEntry {
+            track_id: "kv-test".into(),
+            path: PathBuf::from("晴天.flac"),
+            title: "晴天".into(),
+            artist: "周杰伦".into(),
+            album: "叶惠美".into(),
+            album_artist: None,
+            year: Some(2003),
+            genre: Some("Pop Ballad".into()),
+            duration_ms: 240_000,
+            sample_rate: 44100,
+            channels: 2,
+            format_label: "FLAC".into(),
+            cue_start_ms: None,
+            cue_end_ms: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+        };
+        let album = AlbumTheme {
+            album_key: "yhm".into(),
+            surface_mode: SurfaceMode::Dark,
+            palette_id: "rain_slate_silver".into(),
+            stage_layout: StageLayout::EditorialLeft,
+            preferred_bg: "aurora_field".into(),
+            preferred_fg: "particle_drift".into(),
+            mood: vec!["nostalgic".into(), "rain".into()],
+        };
+        let fb = "User previously liked palettes: ink_pine_mist, rain_slate_silver.";
+
+        let p1 = luma_core::build_dynamic_user_prompt(
+            &track,
+            &ana,
+            &lyrics,
+            PrivacyMode::Full,
+            Some(&album),
+            Some(fb),
+            Some("暖金阳光与飘落花瓣"),
+        );
+        let p2 = luma_core::build_dynamic_user_prompt(
+            &track,
+            &ana,
+            &lyrics,
+            PrivacyMode::Full,
+            Some(&album),
+            Some(fb),
+            Some("新海诚雨夜与镜头散景"),
+        );
+
+        let r1 = stream_ndjson_direct(&cfg, &p1, |_| {}).expect("turn 1");
+        let r2 = stream_ndjson_direct(&cfg, &p2, |_| {}).expect("turn 2 (same song new inspiration)");
+        let r3 = repair_ndjson_retry(
+            &cfg,
+            &p1,
+            &r1.raw_lines.iter().take(1).cloned().collect::<Vec<_>>(),
+            &["missing lyric_visual ops".into()],
+            |_| {},
+        )
+        .expect("turn 3 (multi-turn repair)");
+
+        println!(
+            "[KV_BENCH] T1_base: prompt={} cached={} ({:.1}%) uncached={} ttfb={}ms total={}ms",
+            r1.usage.prompt_tokens,
+            r1.usage.cached_tokens,
+            r1.usage.cache_hit_pct(),
+            r1.usage.uncached_prompt_tokens(),
+            r1.usage.ttfb_ms,
+            r1.usage.total_ms,
+        );
+        println!(
+            "[KV_BENCH] T2_mood: prompt={} cached={} ({:.1}%) uncached={} ttfb={}ms total={}ms",
+            r2.usage.prompt_tokens,
+            r2.usage.cached_tokens,
+            r2.usage.cache_hit_pct(),
+            r2.usage.uncached_prompt_tokens(),
+            r2.usage.ttfb_ms,
+            r2.usage.total_ms,
+        );
+        println!(
+            "[KV_BENCH] T3_repair: prompt={} cached={} ({:.1}%) uncached={} ttfb={}ms total={}ms",
+            r3.usage.prompt_tokens,
+            r3.usage.cached_tokens,
+            r3.usage.cache_hit_pct(),
+            r3.usage.uncached_prompt_tokens(),
+            r3.usage.ttfb_ms,
+            r3.usage.total_ms,
+        );
+        assert!(r2.usage.cached_tokens > r1.usage.cached_tokens, "same-song mood tweak should reuse lyrics KV prefix");
+        assert!(r3.usage.cached_tokens >= r2.usage.cached_tokens, "multi-turn repair should reuse turn-1 KV prefix");
     }
 }

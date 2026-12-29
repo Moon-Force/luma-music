@@ -41,11 +41,25 @@ pub struct SceneVersionStore {
 }
 
 impl SceneVersionStore {
-    /// 优先返回用户评分最高且最新的场景版本（换模型或升级 Prompt 绝不自动作废旧缓存）。
+    /// 优先返回该曲目默认（无一次性灵感覆盖）且评分最高、提示词版本最新的场景。
     pub fn best_scene(&self) -> Option<&CachedSceneVersion> {
+        self.best_scene_for_mood(None)
+    }
+
+    /// 按 `custom_mood` 隔离检索场景缓存：
+    /// - `None`：仅匹配默认歌词分镜版本（绝不被用户随手输入的灵感串味覆盖）；
+    /// - `Some(m)`：精确匹配同一灵感（去除首尾空白），再次输入同灵感可 0ms 本地命中。
+    ///
+    /// 排序优先级：`用户评分 > 提示词架构版本 > 创建时间`，保留用户点赞旧版同时自动优先新版电影级视觉。
+    pub fn best_scene_for_mood(&self, custom_mood: Option<&str>) -> Option<&CachedSceneVersion> {
+        let needle = custom_mood.map(str::trim).filter(|s| !s.is_empty());
         self.versions
             .iter()
-            .max_by_key(|v| (v.rating, v.created_unix))
+            .filter(|v| {
+                let vm = v.custom_mood.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                vm == needle
+            })
+            .max_by_key(|v| (v.rating, v.prompt_version, v.created_unix))
     }
 }
 
@@ -137,6 +151,15 @@ impl TokenLedger {
             self.consecutive_failures = 0;
         }
     }
+
+    /// 累计云端 KV Prefix Cache 命中率（0.0..=1.0）。
+    pub fn cache_hit_ratio(&self) -> f32 {
+        if self.total_prompt_tokens == 0 {
+            0.0
+        } else {
+            (self.total_cached_tokens as f32 / self.total_prompt_tokens as f32).clamp(0.0, 1.0)
+        }
+    }
 }
 
 /// 三层缓存管理器（分析 / 多版本场景 / 专辑主题 + LRU 磁盘限额）。
@@ -188,11 +211,20 @@ impl CacheManager {
     }
 
     pub fn load_best_scene(&self, track_id: &str, lyrics_hash: &str) -> Option<SceneScript> {
+        self.load_best_scene_for_mood(track_id, lyrics_hash, None)
+    }
+
+    pub fn load_best_scene_for_mood(
+        &self,
+        track_id: &str,
+        lyrics_hash: &str,
+        custom_mood: Option<&str>,
+    ) -> Option<SceneScript> {
         let p = self.scene_store_path(track_id, lyrics_hash);
         let text = fs::read_to_string(p).ok()?;
         let store: SceneVersionStore = serde_json::from_str(&text).ok()?;
         store
-            .best_scene()
+            .best_scene_for_mood(custom_mood)
             .map(|v| migrate_scene_if_needed(v.script.clone()))
     }
 
@@ -219,18 +251,31 @@ impl CacheManager {
             });
 
         let ts = now_unix_secs();
+        let normalized_mood = custom_mood
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         store.versions.push(CachedSceneVersion {
             version_id: format!("v{ts}"),
             model_id: model_id.to_string(),
             prompt_version,
             created_unix: ts,
             rating: 0,
-            custom_mood,
+            custom_mood: normalized_mood,
             script,
         });
-        // 每首歌最多保留最近 6 个版本
-        if store.versions.len() > 6 {
-            store.versions.remove(0);
+        // 每首歌最多保留最近 8 个版本；淘汰时优先保留默认歌词分镜，绝不让一次性灵感把默认版本挤出缓存
+        while store.versions.len() > 8 {
+            let default_count = store.versions.iter().filter(|v| v.custom_mood.is_none()).count();
+            let drop_idx = if default_count <= 1 {
+                store
+                    .versions
+                    .iter()
+                    .position(|v| v.custom_mood.is_some())
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            store.versions.remove(drop_idx);
         }
         if let Ok(text) = serde_json::to_string_pretty(&store) {
             let tmp = p.with_extension("json.tmp");
@@ -295,12 +340,13 @@ impl CacheManager {
         }
         let too_flashy = entries.iter().filter(|e| e.kind == FeedbackKind::TooFlashy).count();
         let too_plain = entries.iter().filter(|e| e.kind == FeedbackKind::TooPlain).count();
-        let liked: Vec<String> = entries
+        // 使用 BTreeSet 去重并按字典序稳定输出，避免多点一次赞导致 Prompt 前缀顺序抖动破坏云端 KV Cache
+        let liked_set: std::collections::BTreeSet<String> = entries
             .iter()
-            .filter(|e| e.kind == FeedbackKind::Like)
-            .map(|e| e.palette_id.clone())
-            .take(3)
+            .filter(|e| e.kind == FeedbackKind::Like && !e.palette_id.trim().is_empty())
+            .map(|e| e.palette_id.trim().to_string())
             .collect();
+        let liked: Vec<String> = liked_set.into_iter().take(3).collect();
 
         let mut hints = Vec::new();
         if too_flashy > too_plain {
@@ -398,5 +444,82 @@ mod tests {
         assert!(l2.can_request(100).is_ok());
         l2.record_failure(); // 第 3 次触发熔断 5 分钟
         assert!(l2.can_request(100).is_err());
+        assert!((ledger.cache_hit_ratio() - 0.8).abs() < 1e-5);
+    }
+
+    #[test]
+    fn custom_mood_versions_do_not_pollute_default_scene_cache() {
+        use crate::palettes::SurfaceMode;
+        use crate::scene::{PaletteSpec, SceneTheme, StageLayout};
+
+        let make_script = |rationale: &str| SceneScript {
+            version: 2,
+            source: "test".into(),
+            theme: SceneTheme {
+                surface_mode: SurfaceMode::Dark,
+                stage_layout: StageLayout::EditorialLeft,
+                mood: vec![],
+                palette: PaletteSpec {
+                    id: "rain_slate_silver".into(),
+                    lightness_shift: 0.0,
+                    temperature_shift: 0.0,
+                    accent_chroma_scale: 1.0,
+                },
+                rationale: rationale.into(),
+            },
+            base_layers: vec![],
+            timeline: vec![],
+            cues: vec![],
+            lyric_visuals: vec![],
+        };
+
+        let store = SceneVersionStore {
+            track_id: "trk1".into(),
+            lyrics_hash: "abc".into(),
+            versions: vec![
+                CachedSceneVersion {
+                    version_id: "v1".into(),
+                    model_id: "deepseek-flash".into(),
+                    prompt_version: 2,
+                    created_unix: 100,
+                    rating: 0,
+                    custom_mood: None,
+                    script: make_script("old-v2-default"),
+                },
+                CachedSceneVersion {
+                    version_id: "v2".into(),
+                    model_id: "deepseek-flash".into(),
+                    prompt_version: 3,
+                    created_unix: 150,
+                    rating: 0,
+                    custom_mood: None,
+                    script: make_script("new-v3-default"),
+                },
+                CachedSceneVersion {
+                    version_id: "v3".into(),
+                    model_id: "deepseek-flash".into(),
+                    prompt_version: 3,
+                    created_unix: 200,
+                    rating: 0,
+                    custom_mood: Some("赛博霓虹机甲".into()),
+                    script: make_script("custom-cyber"),
+                },
+            ],
+        };
+
+        // 默认播放绝不被更新时间的 custom_mood 串味，且自动优选新版 prompt_version=3
+        assert_eq!(
+            store.best_scene().map(|v| v.script.theme.rationale.as_str()),
+            Some("new-v3-default")
+        );
+        // 再次输入同一灵感可精准命中本地缓存
+        assert_eq!(
+            store
+                .best_scene_for_mood(Some(" 赛博霓虹机甲 "))
+                .map(|v| v.script.theme.rationale.as_str()),
+            Some("custom-cyber")
+        );
+        // 新灵感未命中本地缓存
+        assert!(store.best_scene_for_mood(Some("极光星海")).is_none());
     }
 }
