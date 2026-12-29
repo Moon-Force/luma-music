@@ -1,12 +1,17 @@
 [package]
 name = "luma-core"
-version = "0.1.0-m0"
+version = "0.2.0"
 edition = "2021"
-description = "Platform-independent DSP, audio analysis, smoothing, and OKLab color core for Luma Music"
+description = "Platform-independent DSP, MIR analyzer, lyrics/CUE/library, SceneScript v2.2, Binding VM, Reconciler, and Resource Governor for Luma Music"
 license-file = "../../LICENSE"
 
 [dependencies]
 rustfft = "6.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+encoding_rs = "0.8"
+blake3 = "1.5"
+postcard = { version = "1.1", features = ["alloc"] }
 
 [lints.clippy]
 unwrap_used = "deny"

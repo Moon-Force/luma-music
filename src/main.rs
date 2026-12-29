@@ -1,29 +1,108 @@
-//! Luma Music — M0 技术验证 Spike 入口
-//! 快捷键：
-//! - 拖放任意 FLAC / MP3 / WAV / OGG / M4A 文件到窗口即可播放
-//! - Space : 播放 / 暂停
-//! - 1 ~ 4 : 切换内置策展画廊色板
-//! - M     : 切回内置 120 BPM 氛围测试源
-//! - F3    : 切换标题栏实时性能与内存占用（Private / WorkingSet / FPS / Underrun）
+//! Luma Music v1.0-rc1 — 动态 LLM 特效本地音乐播放器
+//!
+//! 核心架构（v1.3）：
+//! - 单进程有限专用线程：UI/Render + Audio RT(纯消费) + Audio Decode&DSP + Analysis + LLM&Cache Worker + Library Worker
+//! - 统一 `DisplayList` + `cosmic-text` memmap 字体：沉浸模式（wgpu 6 槽位 HDR）与纯净模式（0 MB 显存 CPU 光栅）共享一套 UI
+//! - 流式 NDJSON + State-Preserving Reconciler + `play_epoch` 1.5s 防抖 + 三层缓存 + 熔断预算护栏
 
 mod audio;
+mod cover;
 mod gfx;
 mod telemetry;
+mod ui;
+mod win32;
 
-use audio::AudioEngine;
-use gfx::GfxStage;
-use luma_core::{CuratedPalette, EnvelopeFollower, SignalSnapshot, SpringSmoother, CURATED_PALETTES};
+use audio::{analyze_track_offline, AudioCommand, AudioEngine, AudioEvent};
+use cover::{load_lyrics_for_track, load_or_cache_cover, scan_paths_for_tracks, CoverArt};
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use gfx::{GfxStage, StageRenderParams};
+use luma_core::{
+    adjust_oklab, build_dynamic_user_prompt, export_m3u8, find_palette, generate_local_rule_scene,
+    lerp_oklab, lyrics_content_hash, parse_lrc, parse_m3u8_bytes, AlbumTheme, AppConfig, AppPaths,
+    CacheManager, CueAction, CuratedPalette, DirectorMode, EnvelopeFollower, FeedbackEntry,
+    FeedbackKind, LibraryIndex, LyricsDoc, PlayQueue, PrivacyMode, QualityTier, ReplayGainMode,
+    ResourceGovernor, SanitizeContext, SceneReconciler, SceneScript, SignalRecording,
+    SignalSnapshot, SpringSmoother, SurfaceMode, TokenLedger, TrackAnalysis, TrackEntry,
+    WasapiMode, CURATED_PALETTES,
+};
+use luma_llm::{
+    check_github_latest_release, generate_album_theme, repair_ndjson_retry,
+    run_local_llama_sidecar, stream_ndjson_direct, CloudDirectorConfig,
+};
+use std::collections::HashSet;
+use std::fs;
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
-use std::time::Instant;
-use telemetry::{enable_dark_titlebar, query_memory_mb, Telemetry};
+use std::thread;
+use std::time::{Duration, Instant};
+use telemetry::Telemetry;
+use ui::cpu_raster::{DisplayList, DisplayRasterizer};
+use ui::{build_ui_display_list, HitZone, UiAction, UiFrameInput, WindowMode};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, WindowEvent};
+use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Window, WindowId};
+
+const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct DirectTrackJob {
+    epoch: u64,
+    track: TrackEntry,
+    raw_lrc: String,
+    lyrics: LyricsDoc,
+    cover_palette: Option<&'static str>,
+    custom_mood: Option<String>,
+    force_regenerate: bool,
+    config: AppConfig,
+    api_key: Option<String>,
+    max_particles: u32,
+    is_prefetch: bool,
+}
+
+enum DirectorJob {
+    DirectTrack(Box<DirectTrackJob>),
+    CheckUpdates,
+}
+
+enum DirectorMsg {
+    AnalysisReady {
+        epoch: u64,
+        analysis: TrackAnalysis,
+        lyrics: LyricsDoc,
+    },
+    CachedSceneHit {
+        epoch: u64,
+        script: SceneScript,
+    },
+    StreamLine {
+        epoch: u64,
+        line: String,
+    },
+    StreamFinished {
+        epoch: u64,
+        ledger: TokenLedger,
+        toast: String,
+    },
+    SidecarSceneReady {
+        epoch: u64,
+        script: SceneScript,
+        toast: String,
+    },
+    Toast(String),
+}
+
+enum LibraryJob {
+    ScanPaths(Vec<PathBuf>),
+}
+
+enum LibraryMsg {
+    TracksScanned(Vec<TrackEntry>),
+}
 
 struct SmoothedSignals {
     energy: SpringSmoother,
@@ -37,9 +116,8 @@ struct SmoothedSignals {
 impl SmoothedSignals {
     fn new() -> Self {
         Self {
-            // 氛围类走临界阻尼弹簧，律动类走快起慢落包络（v1.2 分策略平滑）
             energy: SpringSmoother::new(0.0, 28.0, 0.85),
-            centroid: SpringSmoother::new(0.3, 18.0, 0.9),
+            centroid: SpringSmoother::new(0.35, 18.0, 0.90),
             bass: EnvelopeFollower::new(0.012, 0.14),
             mid: EnvelopeFollower::new(0.018, 0.16),
             high: EnvelopeFollower::new(0.015, 0.12),
@@ -47,96 +125,974 @@ impl SmoothedSignals {
         }
     }
 
-    fn step(&mut self, raw: SignalSnapshot, dt: f32) -> SignalSnapshot {
+    fn snap_on_seek(&mut self, raw: &SignalSnapshot) {
+        self.energy.snap_toward(raw.energy, 0.75);
+        self.centroid.snap_toward(raw.centroid, 0.75);
+    }
+
+    fn step(&mut self, raw: SignalSnapshot, dt: f32, reduce_motion: bool) -> SignalSnapshot {
+        let damp = if reduce_motion { 0.35 } else { 1.0 };
         SignalSnapshot {
             rms: raw.rms,
-            bass: self.bass.update(raw.bass, dt),
+            peak: raw.peak,
+            bass: self.bass.update(raw.bass * damp, dt),
             low_mid: raw.low_mid,
-            mid: self.mid.update(raw.mid, dt),
-            high: self.high.update(raw.high, dt),
+            mid: self.mid.update(raw.mid * damp, dt),
+            high_mid: raw.high_mid,
+            high: self.high.update(raw.high * damp, dt),
             energy: self.energy.update(raw.energy, dt),
             centroid: self.centroid.update(raw.centroid, dt),
+            flatness: raw.flatness,
             flux: raw.flux,
-            beat_env: self.beat.update(raw.beat_env, dt),
+            beat_pulse: raw.beat_pulse * damp,
+            beat_env: self.beat.update(raw.beat_env * damp, dt),
+            beat_phase: raw.beat_phase,
+            bpm: raw.bpm,
+            bpm_norm: raw.bpm_norm,
             beat_confidence: raw.beat_confidence,
+            key_major: raw.key_major,
+            chroma: raw.chroma,
+            bands: raw.bands,
+            segment_progress: raw.segment_progress,
+            line_progress: raw.line_progress,
+            word_progress: raw.word_progress,
+            lyric_line_norm: raw.lyric_line_norm,
             play_time_sec: raw.play_time_sec,
         }
     }
 }
 
+struct PendingLlmDebounce {
+    epoch: u64,
+    ready_at: Instant,
+    custom_mood: Option<String>,
+    force_regenerate: bool,
+}
+
 struct LumaApp {
-    initial_file: Option<PathBuf>,
-    window: Option<Arc<Window>>,
+    paths: AppPaths,
+    config: AppConfig,
+    cache: Arc<CacheManager>,
+    ledger: TokenLedger,
+    api_key: Option<String>,
+    smoke_exit_secs: Option<f32>,
+    initial_inputs: Vec<PathBuf>,
+
+    // 严格声明顺序：gfx 必须在 window 之前声明，确保即使意外 unwind 也先释放 DXGI SwapChain 再销毁 HWND
     gfx: Option<GfxStage>,
     audio: Option<AudioEngine>,
+    window: Option<Arc<Window>>,
+    hwnd: isize,
+    rasterizer: DisplayRasterizer,
+    display_list: DisplayList,
+    hit_zones: Vec<HitZone>,
+    ui_dirty: bool,
+
+    // Workers
+    dir_tx: Sender<DirectorJob>,
+    dir_rx: Receiver<DirectorMsg>,
+    lib_tx: Sender<LibraryJob>,
+    lib_rx: Receiver<LibraryMsg>,
+
+    // Playback & EFX state
+    queue: PlayQueue,
+    play_epoch: u64,
+    pending_llm: Option<PendingLlmDebounce>,
+    current_analysis: Option<TrackAnalysis>,
+    current_lyrics: LyricsDoc,
+    current_raw_lrc: String,
+    current_cover: Option<CoverArt>,
+    reconciler: SceneReconciler,
+    current_palette: CuratedPalette,
+    fired_cues: HashSet<usize>,
+    cue_pulse: f32,
+    burst_impulse: f32,
+    active_echo: Option<(String, Instant)>,
+    sigrec_active: Option<SignalRecording>,
+
+    // UI & Interaction state
+    window_mode: WindowMode,
+    minimized: bool,
+    modifiers: ModifiersState,
+    cursor_pos: (f32, f32),
+    last_mouse_move: Instant,
+    controls_alpha: f32,
+    show_hud: bool,
+    show_library: bool,
+    show_settings: bool,
+    show_mood_input: bool,
+    mood_text: String,
+    ime_preedit: String,
+    library_scroll: usize,
+    toast: Option<(String, Instant)>,
+
+    // Timing & Governor
     start_time: Instant,
     last_frame: Instant,
-    last_hud_update: Instant,
-    minimized: bool,
-    show_hud: bool,
-    palette_idx: usize,
-    current_palette: CuratedPalette,
+    last_ui_refresh: Instant,
+    last_power_check: Instant,
+    on_battery: bool,
+    sys_reduce_motion: bool,
+    governor: ResourceGovernor,
     smooth: SmoothedSignals,
     telemetry: Telemetry,
 }
 
 impl LumaApp {
-    fn new(initial_file: Option<PathBuf>) -> Self {
+    fn new(
+        paths: AppPaths,
+        config: AppConfig,
+        initial_inputs: Vec<PathBuf>,
+        smoke_exit_secs: Option<f32>,
+    ) -> Self {
+        let cache = Arc::new(CacheManager::new(paths.clone(), config.cache_limit_mb));
+        let ledger = TokenLedger::load(&paths.ledger_file());
+        let api_key = win32::load_api_key(&paths.secrets_file());
+
+        // 启动专职 LLM & Cache Worker（独立于扫盘，永不被曲库 I/O 饿死）
+        let (dir_tx, dir_job_rx) = unbounded::<DirectorJob>();
+        let (dir_msg_tx, dir_rx) = unbounded::<DirectorMsg>();
+        let worker_cache = Arc::clone(&cache);
+        let worker_paths = paths.clone();
+        let _ = thread::Builder::new()
+            .name("luma-llm-cache".into())
+            .spawn(move || director_worker(dir_job_rx, dir_msg_tx, worker_cache, worker_paths));
+
+        // 启动低优先级曲库扫描 Worker
+        let (lib_tx, lib_job_rx) = unbounded::<LibraryJob>();
+        let (lib_msg_tx, lib_rx) = unbounded::<LibraryMsg>();
+        let lib_paths = paths.clone();
+        let _ = thread::Builder::new()
+            .name("luma-library-io".into())
+            .spawn(move || library_worker(lib_job_rx, lib_msg_tx, lib_paths));
+
+        let mut queue = PlayQueue::new(0x104A_2026);
+        if let Some(idx) = LibraryIndex::load(&paths.library_index()) {
+            if !idx.tracks.is_empty() {
+                queue.set_tracks(idx.tracks, 0);
+            }
+        }
+
+        let default_scene = default_synth_scene();
         let now = Instant::now();
         Self {
-            initial_file,
+            paths,
+            config,
+            cache,
+            ledger,
+            api_key,
+            smoke_exit_secs,
+            initial_inputs,
             window: None,
+            hwnd: 0,
             gfx: None,
             audio: None,
+            rasterizer: DisplayRasterizer::new(),
+            display_list: DisplayList::default(),
+            hit_zones: Vec::new(),
+            ui_dirty: true,
+            dir_tx,
+            dir_rx,
+            lib_tx,
+            lib_rx,
+            queue,
+            play_epoch: 0,
+            pending_llm: None,
+            current_analysis: None,
+            current_lyrics: LyricsDoc::default(),
+            current_raw_lrc: String::new(),
+            current_cover: None,
+            reconciler: SceneReconciler::new(default_scene),
+            current_palette: CURATED_PALETTES[0],
+            fired_cues: HashSet::new(),
+            cue_pulse: 0.0,
+            burst_impulse: 0.0,
+            active_echo: None,
+            sigrec_active: None,
+            window_mode: WindowMode::Immersive,
+            minimized: false,
+            modifiers: ModifiersState::empty(),
+            cursor_pos: (0.0, 0.0),
+            last_mouse_move: now,
+            controls_alpha: 1.0,
+            show_hud: false,
+            show_library: false,
+            show_settings: false,
+            show_mood_input: false,
+            mood_text: String::new(),
+            ime_preedit: String::new(),
+            library_scroll: 0,
+            toast: None,
             start_time: now,
             last_frame: now,
-            last_hud_update: now,
-            minimized: false,
-            show_hud: true,
-            palette_idx: 0,
-            current_palette: CURATED_PALETTES[0],
+            last_ui_refresh: now,
+            last_power_check: now,
+            on_battery: win32::is_on_battery(),
+            sys_reduce_motion: win32::system_prefers_reduced_motion(),
+            governor: ResourceGovernor::new(),
             smooth: SmoothedSignals::new(),
             telemetry: Telemetry::new(),
         }
     }
 
-    fn blend_palette(&mut self, dt: f32) {
-        let target = &CURATED_PALETTES[self.palette_idx];
-        let k = 1.0 - (-dt * 3.5).exp();
-        let lerp3 = |a: &mut [f32; 3], b: [f32; 3]| {
-            for i in 0..3 {
-                a[i] += (b[i] - a[i]) * k;
-            }
-        };
-        lerp3(&mut self.current_palette.bg, target.bg);
-        lerp3(&mut self.current_palette.primary, target.primary);
-        lerp3(&mut self.current_palette.secondary, target.secondary);
-        lerp3(&mut self.current_palette.accent, target.accent);
-        self.current_palette.name = target.name;
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + Duration::from_secs(4)));
+        self.ui_dirty = true;
     }
 
-    fn update_title(&self) {
-        let Some(window) = &self.window else { return };
-        let track = self
-            .audio
-            .as_ref()
-            .map(|a| a.shared.track_label())
-            .unwrap_or_else(|| "No Audio".to_string());
+    fn effective_reduce_motion(&self) -> bool {
+        self.config
+            .reduce_motion_override
+            .unwrap_or(self.sys_reduce_motion)
+    }
 
-        if self.show_hud {
-            let (priv_mb, ws_mb) = query_memory_mb();
-            let title = format!(
-                "Luma M0 | {} | {:.0} FPS · {:.2}ms | Priv {:.1}MB / WS {:.1}MB | Underrun {} | [1-4色板 Space暂停 F3]",
-                track,
-                self.telemetry.fps_ema,
-                self.telemetry.submit_ms_ema,
-                priv_mb,
-                ws_mb,
-                self.telemetry.underruns(),
+    fn prefer_light_surface(&self) -> bool {
+        self.config.user_surface_pref == "light"
+    }
+
+    fn save_config(&self) {
+        let _ = self.config.save_atomic(&self.paths.config_file());
+    }
+
+    /// 规范退出流程：先等待 GPU 空闲并释放 DXGI SwapChain，再停止音频并关闭窗口。
+    fn shutdown(&mut self, event_loop: &ActiveEventLoop) {
+        win32::unregister_global_hotkeys(self.hwnd);
+        win32::remove_tray_icon(self.hwnd);
+        self.save_config();
+        if let Some(gfx) = self.gfx.take() {
+            gfx.wait_idle_and_drop();
+        }
+        self.audio = None;
+        self.window = None;
+        event_loop.exit();
+    }
+
+    /// 切换或加载队列中的当前曲目（0ms 本地规则保底 + 1.5s 防抖触发云端流式导演 + 预加载下一首 Gapless）。
+    fn play_current_track(&mut self, force_regenerate: bool, custom_mood: Option<String>) {
+        let Some(track) = self.queue.current().cloned() else {
+            return;
+        };
+        self.play_epoch += 1;
+        let epoch = self.play_epoch;
+        self.fired_cues.clear();
+        self.active_echo = None;
+        self.cue_pulse = 0.0;
+        self.burst_impulse = 0.0;
+
+        // 1. 读分析缓存（若有）并启动播放
+        let cached_ana = self.cache.load_analysis(&track.track_id);
+        let approx_lufs = cached_ana.as_ref().map(|a| a.approx_lufs);
+        if let Some(audio) = &self.audio {
+            audio.send(AudioCommand::LoadTrack {
+                track: track.clone(),
+                approx_lufs,
+                rg_mode: self.config.replaygain_mode,
+                preamp_db: self.config.replaygain_preamp_db,
+            });
+            // 预加载下一首实现采样栅栏无缝切歌（Gapless）
+            if let Some(next_tr) = self.queue.peek_next().cloned() {
+                let next_lufs = self.cache.load_analysis(&next_tr.track_id).map(|a| a.approx_lufs);
+                audio.send(AudioCommand::PreloadNext {
+                    track: next_tr,
+                    approx_lufs: next_lufs,
+                    rg_mode: self.config.replaygain_mode,
+                    preamp_db: self.config.replaygain_preamp_db,
+                });
+            }
+        }
+
+        // 2. 加载封面缩略图与歌词
+        self.current_cover = load_or_cache_cover(&track, &self.paths.cache_covers_dir());
+        let onsets = cached_ana
+            .as_ref()
+            .map(|a| a.onset_times_ms.as_slice())
+            .unwrap_or(&[]);
+        let (lyrics, raw_lrc) = load_lyrics_for_track(&track, onsets);
+        self.current_lyrics = lyrics;
+        self.current_raw_lrc = raw_lrc;
+        self.current_analysis = cached_ana.clone();
+
+        // 3. 场景 0ms 零等待接管：优先命中缓存，否则本地规则导演立即接管
+        let lhash = lyrics_content_hash(&self.current_raw_lrc);
+        let cover_hint = self.current_cover.as_ref().map(|c| c.palette_hint);
+        if !force_regenerate && custom_mood.is_none() {
+            if let Some(cached_scene) = self.cache.load_best_scene(&track.track_id, &lhash) {
+                self.reconciler = SceneReconciler::new(cached_scene);
+                self.ui_dirty = true;
+                self.schedule_next_prefetch();
+                return;
+            }
+        }
+
+        let fallback_ana = cached_ana.unwrap_or_else(|| TrackAnalysis {
+            version: luma_core::ANALYZER_VERSION,
+            track_id: track.track_id.clone(),
+            duration_ms: track.duration_ms.max(60_000),
+            bpm: 100.0,
+            beat_confidence: 0.65,
+            approx_lufs: -16.0,
+            avg_centroid: 0.4,
+            key_name: "A minor".into(),
+            key_major: 0.45,
+            avg_chroma: [0.2; 12],
+            energy_curve: vec![0.4; 20],
+            beat_times_ms: vec![],
+            onset_times_ms: vec![],
+            segments: vec![],
+        });
+
+        let baseline = if self.config.director_mode == DirectorMode::ManualPreset {
+            let mut s = generate_local_rule_scene(
+                &track,
+                &fallback_ana,
+                &self.current_lyrics,
+                Some(&self.config.manual_palette_id),
+                self.prefer_light_surface(),
             );
-            window.set_title(&title);
+            s.source = "Manual Preset".into();
+            s
         } else {
-            window.set_title(&format!("Luma — {track}"));
+            generate_local_rule_scene(
+                &track,
+                &fallback_ana,
+                &self.current_lyrics,
+                cover_hint,
+                self.prefer_light_surface(),
+            )
+        };
+        self.reconciler = SceneReconciler::new(baseline);
+        self.ui_dirty = true;
+
+        // 4. 设置 1.5s 防抖（若用户手动点重编则立即触发，防止快速连切 10 首狂烧 Token）
+        let delay = if force_regenerate || custom_mood.is_some() {
+            Duration::from_millis(20)
+        } else {
+            Duration::from_millis(1500)
+        };
+        self.pending_llm = Some(PendingLlmDebounce {
+            epoch,
+            ready_at: Instant::now() + delay,
+            custom_mood,
+            force_regenerate,
+        });
+    }
+
+    fn schedule_next_prefetch(&self) {
+        if !self.config.prefetch_next
+            || self.config.privacy_mode == PrivacyMode::Offline
+            || self.config.director_mode != DirectorMode::AutoLlm
+            || self.api_key.is_none()
+        {
+            return;
+        }
+        let Some(next_tr) = self.queue.peek_next().cloned() else { return };
+        let (lyrics, raw_lrc) = load_lyrics_for_track(&next_tr, &[]);
+        let lhash = lyrics_content_hash(&raw_lrc);
+        if self.cache.load_best_scene(&next_tr.track_id, &lhash).is_some() {
+            return;
+        }
+        let _ = self.dir_tx.send(DirectorJob::DirectTrack(Box::new(DirectTrackJob {
+            epoch: 0, // 预取不绑定当前舞台 epoch
+            track: next_tr,
+            raw_lrc,
+            lyrics,
+            cover_palette: None,
+            custom_mood: None,
+            force_regenerate: false,
+            config: self.config.clone(),
+            api_key: self.api_key.clone(),
+            max_particles: self.governor.tier.max_particles(),
+            is_prefetch: true,
+        })));
+    }
+
+    /// 切换纯净模式：开启时彻底销毁 wgpu GPU 设备（0 MB 显存）并暂停实时 FFT（0% CPU）！
+    fn toggle_pure_mode(&mut self) {
+        self.config.pure_mode = !self.config.pure_mode;
+        self.save_config();
+        if let Some(audio) = &self.audio {
+            audio
+                .shared
+                .fft_enabled
+                .store(!self.config.pure_mode && !self.minimized, Ordering::Relaxed);
+        }
+        if self.config.pure_mode {
+            self.gfx = None; // 销毁 DX12 Device 与全部离屏纹理，归还显存与驱动常驻内存
+            self.set_toast("已进入纯净模式（GPU 设备已释放 · 0 MB 显存）");
+        } else if let Some(win) = &self.window {
+            let pdir = self.paths.primitives_dir();
+            match GfxStage::new(Arc::clone(win), self.governor.tier, Some(&pdir)) {
+                Ok(stage) => {
+                    self.gfx = Some(stage);
+                    self.set_toast("已恢复沉浸 HDR 特效舞台");
+                }
+                Err(e) => {
+                    self.config.pure_mode = true;
+                    self.set_toast(format!("重建 GPU 舞台失败: {e}"));
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn toggle_window_mode(&mut self, target: WindowMode) {
+        self.window_mode = if self.window_mode == target {
+            WindowMode::Immersive
+        } else {
+            target
+        };
+        if let Some(win) = &self.window {
+            match self.window_mode {
+                WindowMode::Immersive => {
+                    let _ = win.request_inner_size(LogicalSize::new(1160.0, 720.0));
+                    win.set_decorations(true);
+                    win32::set_window_overlay_flags(self.hwnd, false, false);
+                    win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, false);
+                }
+                WindowMode::MiniBar => {
+                    let _ = win.request_inner_size(LogicalSize::new(380.0, 76.0));
+                    win.set_decorations(false);
+                    win32::set_window_overlay_flags(self.hwnd, true, false);
+                    win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, true);
+                }
+                WindowMode::DesktopLyrics => {
+                    let _ = win.request_inner_size(LogicalSize::new(760.0, 92.0));
+                    win.set_decorations(false);
+                    win32::set_window_overlay_flags(self.hwnd, true, false);
+                    self.set_toast("桌面歌词模式（再按 T 返回主界面）");
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn handle_ui_action(&mut self, action: UiAction) {
+        match action {
+            UiAction::TogglePlay => {
+                if let Some(audio) = &self.audio {
+                    audio.send(AudioCommand::TogglePause);
+                }
+            }
+            UiAction::PrevTrack => {
+                if self.queue.previous().is_some() {
+                    self.play_current_track(false, None);
+                }
+            }
+            UiAction::NextTrack => {
+                if self.queue.advance().is_some() {
+                    self.play_current_track(false, None);
+                }
+            }
+            UiAction::CyclePlayMode => {
+                let next = self.queue.mode.next();
+                self.queue.set_mode(next);
+                self.set_toast(format!("播放模式: {}", next.label()));
+            }
+            UiAction::SeekFraction(f10000) => {
+                let dur = self
+                    .queue
+                    .current()
+                    .map(|t| t.duration_ms)
+                    .or_else(|| self.current_analysis.as_ref().map(|a| a.duration_ms))
+                    .unwrap_or(60_000);
+                let target_ms = (dur as u128 * f10000 as u128 / 10_000) as u64;
+                if let Some(audio) = &self.audio {
+                    audio.send(AudioCommand::SeekMs(target_ms));
+                    let raw = audio.shared.snapshot();
+                    self.smooth.snap_on_seek(&raw);
+                }
+                // Seek 无状态语义：清空并忽略之前跳过的 cues，绝不一次性炸开历史爆发
+                self.fired_cues.clear();
+                self.cue_pulse = 0.0;
+                self.ui_dirty = true;
+            }
+            UiAction::SetVolume(pct) => {
+                let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
+                self.config.volume = v;
+                if let Some(audio) = &self.audio {
+                    audio.send(AudioCommand::SetVolume(v));
+                }
+                self.save_config();
+            }
+            UiAction::OpenFiles => {
+                let files = win32::pick_audio_files();
+                if !files.is_empty() {
+                    self.ingest_paths(files);
+                }
+            }
+            UiAction::OpenFolder => {
+                if let Some(dir) = win32::pick_music_folder() {
+                    self.ingest_paths(vec![dir]);
+                }
+            }
+            UiAction::TogglePureMode => self.toggle_pure_mode(),
+            UiAction::ToggleMiniBar => self.toggle_window_mode(WindowMode::MiniBar),
+            UiAction::ToggleDesktopLyrics => {
+                self.config.desktop_lyrics = !self.config.desktop_lyrics;
+                self.toggle_window_mode(WindowMode::DesktopLyrics);
+            }
+            UiAction::ToggleLibraryDrawer => {
+                self.show_library = !self.show_library;
+                if self.show_library {
+                    self.show_settings = false;
+                }
+            }
+            UiAction::ToggleSettingsDrawer => {
+                self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.show_library = false;
+                }
+            }
+            UiAction::ToggleMoodInput => {
+                self.show_mood_input = !self.show_mood_input;
+                if let Some(win) = &self.window {
+                    win.set_ime_allowed(self.show_mood_input);
+                }
+            }
+            UiAction::RegenerateLlm => {
+                let mood = if self.mood_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(self.mood_text.trim().to_string())
+                };
+                self.show_mood_input = false;
+                if let Some(win) = &self.window {
+                    win.set_ime_allowed(false);
+                }
+                if self.queue.current().is_some() {
+                    self.play_current_track(true, mood);
+                    self.set_toast("已触发 AI 导演流式重编...");
+                } else {
+                    self.set_toast("请先拖入或打开一首音乐再触发 AI 重编");
+                }
+            }
+            UiAction::Feedback(kind) => {
+                let tid = self
+                    .queue
+                    .current()
+                    .map(|t| t.track_id.clone())
+                    .unwrap_or_else(|| "synth".into());
+                let entry = FeedbackEntry {
+                    unix_secs: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                    track_id: tid.clone(),
+                    palette_id: self.reconciler.scene.theme.palette.id.clone(),
+                    kind,
+                };
+                self.cache.append_feedback(&entry);
+                let lhash = lyrics_content_hash(&self.current_raw_lrc);
+                let delta = match kind {
+                    FeedbackKind::Like => 1,
+                    FeedbackKind::Dislike | FeedbackKind::TooFlashy => -1,
+                    FeedbackKind::TooPlain => 0,
+                };
+                if delta != 0 {
+                    self.cache.rate_latest_scene(&tid, &lhash, delta);
+                }
+                if kind == FeedbackKind::TooFlashy {
+                    self.config.reduce_motion_override = Some(true);
+                    self.save_config();
+                    self.set_toast("已记录「太闪」并柔和动效增益");
+                } else {
+                    self.set_toast(format!("已记录反馈: {kind:?}（将优化后续 AI 编排）"));
+                }
+            }
+            UiAction::PlayTrackIndex(idx) => {
+                if self.queue.jump_to_track(idx).is_some() {
+                    self.play_current_track(false, None);
+                }
+            }
+            UiAction::CyclePrivacyMode => {
+                self.config.privacy_mode = match self.config.privacy_mode {
+                    PrivacyMode::Full => PrivacyMode::Redacted,
+                    PrivacyMode::Redacted => PrivacyMode::Offline,
+                    PrivacyMode::Offline => PrivacyMode::Full,
+                };
+                self.save_config();
+                self.set_toast(format!("隐私模式: {:?}", self.config.privacy_mode));
+            }
+            UiAction::CycleDirectorMode => {
+                self.config.director_mode = match self.config.director_mode {
+                    DirectorMode::AutoLlm => DirectorMode::LocalRule,
+                    DirectorMode::LocalRule => DirectorMode::LocalSidecar,
+                    DirectorMode::LocalSidecar => DirectorMode::ManualPreset,
+                    DirectorMode::ManualPreset => DirectorMode::AutoLlm,
+                };
+                self.save_config();
+                self.set_toast(format!("导演模式: {:?}", self.config.director_mode));
+            }
+            UiAction::CycleReplayGain => {
+                self.config.replaygain_mode = match self.config.replaygain_mode {
+                    ReplayGainMode::Track => ReplayGainMode::Album,
+                    ReplayGainMode::Album => ReplayGainMode::Off,
+                    ReplayGainMode::Off => ReplayGainMode::Track,
+                };
+                self.save_config();
+                self.set_toast(format!("ReplayGain: {:?}", self.config.replaygain_mode));
+            }
+            UiAction::CycleWasapiMode => {
+                self.config.wasapi_mode = match self.config.wasapi_mode {
+                    WasapiMode::Shared => {
+                        if let Some(audio) = &self.audio {
+                            let sr = self
+                                .queue
+                                .current()
+                                .map(|t| t.sample_rate)
+                                .unwrap_or(48_000);
+                            match audio.probe_wasapi_exclusive(sr) {
+                                Ok(msg) => self.set_toast(msg),
+                                Err(err) => self.set_toast(format!("独占探测失败，保持共享: {err}")),
+                            }
+                        }
+                        WasapiMode::Exclusive
+                    }
+                    WasapiMode::Exclusive => {
+                        if let Some(audio) = &self.audio {
+                            audio.shared.exclusive_active.store(false, Ordering::Relaxed);
+                            audio.shared.device_latency_ms.store(22, Ordering::Relaxed);
+                        }
+                        self.set_toast("WASAPI 共享模式");
+                        WasapiMode::Shared
+                    }
+                };
+                self.save_config();
+            }
+            UiAction::AdjustLyricOffset(delta) => {
+                self.config.lyric_offset_ms = (self.config.lyric_offset_ms + delta).clamp(-5000, 5000);
+                self.save_config();
+                self.set_toast(format!("歌词偏移: {:+}ms", self.config.lyric_offset_ms));
+            }
+            UiAction::AdjustAvOffset(delta) => {
+                let dev = self
+                    .audio
+                    .as_ref()
+                    .map(|a| a.shared.device_name())
+                    .unwrap_or_else(|| "Default".into());
+                let cur = self.config.av_offset_for(&dev);
+                let next = (cur + delta).clamp(-500, 500);
+                self.config.device_av_offset_ms.insert(dev, next);
+                if let Some(audio) = &self.audio {
+                    audio.shared.av_offset_ms.store(next, Ordering::Relaxed);
+                }
+                self.save_config();
+                self.set_toast(format!("设备音画偏移: {:+}ms", next));
+            }
+            UiAction::StartClickCalibrator => {
+                if let Some(audio) = &self.audio {
+                    audio.send(AudioCommand::StartClickCalibrator);
+                }
+                self.set_toast("10 秒蓝牙 Click 对拍校准已启动，用 [ / ] 微调偏移");
+            }
+            UiAction::ToggleReduceMotion => {
+                let next = !self.effective_reduce_motion();
+                self.config.reduce_motion_override = Some(next);
+                self.save_config();
+                self.set_toast(if next { "已开启减少动态效果" } else { "已恢复标准动态效果" });
+            }
+            UiAction::ToggleSurfacePref => {
+                self.config.user_surface_pref = match self.config.user_surface_pref.as_str() {
+                    "auto" => "light".into(),
+                    "light" => "dark".into(),
+                    _ => "auto".into(),
+                };
+                self.save_config();
+                self.set_toast(format!("画布极性偏好: {}", self.config.user_surface_pref));
+            }
+            UiAction::CycleQualityLock => {
+                self.governor.locked_tier = match self.governor.locked_tier {
+                    None => Some(QualityTier::L3Ultra),
+                    Some(QualityTier::L3Ultra) => Some(QualityTier::L2Balanced),
+                    Some(QualityTier::L2Balanced) => Some(QualityTier::L1Saver),
+                    Some(QualityTier::L1Saver) => Some(QualityTier::L0Ambient),
+                    Some(QualityTier::L0Ambient) => None,
+                };
+                if let Some(t) = self.governor.locked_tier {
+                    self.governor.tier = t;
+                    self.set_toast(format!("锁定画质档位: {}", t.label()));
+                } else {
+                    self.set_toast("画质档位: 自动弹性治理");
+                }
+            }
+            UiAction::ExportM3u8 => {
+                let entries: Vec<(String, u64, PathBuf)> = self
+                    .queue
+                    .tracks
+                    .iter()
+                    .map(|t| (format!("{} - {}", t.artist, t.title), t.duration_ms, t.path.clone()))
+                    .collect();
+                let out_path = self.paths.root.join("playlist_export.m3u8");
+                let _ = fs::create_dir_all(&self.paths.root);
+                if fs::write(&out_path, export_m3u8(&entries)).is_ok() {
+                    self.set_toast(format!("已导出 M3U8: {}", out_path.display()));
+                }
+            }
+            UiAction::CheckUpdates => {
+                let _ = self.dir_tx.send(DirectorJob::CheckUpdates);
+                self.set_toast("正在手动检查新版本...");
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    fn ingest_paths(&mut self, paths: Vec<PathBuf>) {
+        // 先展开 M3U8 歌单
+        let mut expanded = Vec::new();
+        for p in paths {
+            let is_m3u = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("m3u8") || e.eq_ignore_ascii_case("m3u"))
+                .unwrap_or(false);
+            if is_m3u {
+                if let Ok(bytes) = fs::read(&p) {
+                    expanded.extend(parse_m3u8_bytes(&bytes, &p));
+                }
+            } else {
+                expanded.push(p);
+            }
+        }
+        if !expanded.is_empty() {
+            let _ = self.lib_tx.send(LibraryJob::ScanPaths(expanded));
+            self.set_toast("后台正在扫描音轨与 CUE 分轨...");
+        }
+    }
+
+    fn poll_background_messages(&mut self) {
+        // 1. 音频热插拔恢复与 Gapless 边界事件
+        let mut recovered_dev: Option<String> = None;
+        let mut audio_events: Vec<AudioEvent> = Vec::new();
+        if let Some(audio) = &mut self.audio {
+            if let Some(dev) = audio.poll_device_recovery() {
+                let off = self.config.av_offset_for(&dev);
+                audio.shared.av_offset_ms.store(off, Ordering::Relaxed);
+                recovered_dev = Some(dev);
+            }
+            audio_events = audio.event_rx.try_iter().collect();
+        }
+        if let Some(dev) = recovered_dev {
+            self.set_toast(format!("音频设备已热切换并恢复: {dev}"));
+        }
+        for ev in audio_events {
+            match ev {
+                AudioEvent::TrackAdvanced(next_tid) => {
+                    if let Some(pos) = self.queue.tracks.iter().position(|t| t.track_id == next_tid) {
+                        self.queue.jump_to_track(pos);
+                        self.play_epoch += 1;
+                        self.fired_cues.clear();
+                        if let Some(tr) = self.queue.current().cloned() {
+                            let (lyr, raw) = load_lyrics_for_track(&tr, &[]);
+                            self.current_lyrics = lyr;
+                            self.current_raw_lrc = raw;
+                            self.current_cover =
+                                load_or_cache_cover(&tr, &self.paths.cache_covers_dir());
+                            let lh = lyrics_content_hash(&self.current_raw_lrc);
+                            if let Some(sc) = self.cache.load_best_scene(&tr.track_id, &lh) {
+                                self.reconciler = SceneReconciler::new(sc);
+                            }
+                        }
+                        self.schedule_next_prefetch();
+                        self.ui_dirty = true;
+                    }
+                }
+                AudioEvent::TrackEnded => {
+                    if self.queue.advance().is_some() {
+                        self.play_current_track(false, None);
+                    }
+                }
+                AudioEvent::Error(err) => self.set_toast(err),
+            }
+        }
+
+        // 2. 1.5s 防抖到期，正式向 LLM & Cache Worker 派发精分析与流式导演任务
+        if let Some(pend) = self.pending_llm.as_ref() {
+            if Instant::now() >= pend.ready_at {
+                if let Some(p) = self.pending_llm.take() {
+                    if p.epoch == self.play_epoch {
+                        if let Some(track) = self.queue.current().cloned() {
+                            let _ = self.dir_tx.send(DirectorJob::DirectTrack(Box::new(
+                                DirectTrackJob {
+                                    epoch: p.epoch,
+                                    track,
+                                    raw_lrc: self.current_raw_lrc.clone(),
+                                    lyrics: self.current_lyrics.clone(),
+                                    cover_palette: self.current_cover.as_ref().map(|c| c.palette_hint),
+                                    custom_mood: p.custom_mood,
+                                    force_regenerate: p.force_regenerate,
+                                    config: self.config.clone(),
+                                    api_key: self.api_key.clone(),
+                                    max_particles: self.governor.tier.max_particles(),
+                                    is_prefetch: false,
+                                },
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. 消费 LLM & Cache Worker 回传的流式 NDJSON 与分析结果
+        let dmsgs: Vec<DirectorMsg> = self.dir_rx.try_iter().collect();
+        for msg in dmsgs {
+            match msg {
+                DirectorMsg::AnalysisReady { epoch, analysis, lyrics } if epoch == self.play_epoch => {
+                    self.current_analysis = Some(analysis);
+                    self.current_lyrics = lyrics;
+                    self.ui_dirty = true;
+                }
+                DirectorMsg::CachedSceneHit { epoch, script } if epoch == self.play_epoch => {
+                    self.reconciler = SceneReconciler::new(script);
+                    self.ui_dirty = true;
+                }
+                DirectorMsg::StreamLine { epoch, line } if epoch == self.play_epoch => {
+                    // 用 catch_unwind 隔离任何潜在解析异常，绝不能带崩播放线程！
+                    let lyrics = &self.current_lyrics;
+                    let max_p = self.governor.tier.max_particles();
+                    let ana_opt = self.current_analysis.as_ref();
+                    let pref = if self.prefer_light_surface() {
+                        Some(SurfaceMode::Light)
+                    } else {
+                        None
+                    };
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        let mut ctx = if let Some(ana) = ana_opt {
+                            SanitizeContext::from_track(ana, lyrics, max_p)
+                        } else {
+                            SanitizeContext {
+                                valid_segments: HashSet::new(),
+                                clean_lyrics: lyrics
+                                    .clean_lines_for_llm()
+                                    .into_iter()
+                                    .map(|(i, _, t)| (i, t))
+                                    .collect(),
+                                beat_confidence: 0.7,
+                                max_particle_capacity: max_p,
+                                prefer_surface: pref,
+                            }
+                        };
+                        ctx.prefer_surface = pref;
+                        self.reconciler.apply_ndjson_line(&line, &ctx);
+                    }));
+                    self.ui_dirty = true;
+                }
+                DirectorMsg::StreamFinished { epoch, ledger, toast } => {
+                    self.ledger = ledger;
+                    if epoch == self.play_epoch {
+                        self.set_toast(toast);
+                        self.schedule_next_prefetch();
+                    }
+                }
+                DirectorMsg::SidecarSceneReady { epoch, script, toast } if epoch == self.play_epoch => {
+                    self.reconciler = SceneReconciler::new(script);
+                    self.set_toast(toast);
+                }
+                DirectorMsg::Toast(t) => self.set_toast(t),
+                _ => {}
+            }
+        }
+
+        // 4. 消费曲库扫描结果
+        let lmsgs: Vec<LibraryMsg> = self.lib_rx.try_iter().collect();
+        for LibraryMsg::TracksScanned(tracks) in lmsgs {
+            if tracks.is_empty() {
+                self.set_toast("未发现可支持的音频文件");
+                continue;
+            }
+            let was_empty = self.queue.tracks.is_empty();
+            let first_new = self.queue.tracks.len();
+            let count = tracks.len();
+            for tr in tracks {
+                self.queue.push_track(tr);
+            }
+            if was_empty || count <= 50 {
+                self.queue.jump_to_track(first_new);
+                self.play_current_track(false, None);
+            }
+            self.set_toast(format!("已加入 {count} 首曲目"));
+        }
+    }
+
+    fn blend_palette_oklab(&mut self, dt: f32) {
+        let spec = &self.reconciler.scene.theme.palette;
+        let base = find_palette(&spec.id).unwrap_or(&CURATED_PALETTES[0]);
+        let t_bg = adjust_oklab(base.bg, spec.lightness_shift * 0.4, 0.0, 1.0);
+        let t_pri = adjust_oklab(base.primary, spec.lightness_shift, spec.temperature_shift, 1.0);
+        let t_sec = adjust_oklab(base.secondary, spec.lightness_shift, spec.temperature_shift, 1.0);
+        let t_acc = adjust_oklab(base.accent, 0.0, spec.temperature_shift * 0.5, spec.accent_chroma_scale);
+
+        let k = 1.0 - (-dt * 2.6).exp();
+        self.current_palette.id = base.id;
+        self.current_palette.name = base.name;
+        self.current_palette.surface = base.surface;
+        self.current_palette.bg = lerp_oklab(self.current_palette.bg, t_bg, k);
+        self.current_palette.primary = lerp_oklab(self.current_palette.primary, t_pri, k);
+        self.current_palette.secondary = lerp_oklab(self.current_palette.secondary, t_sec, k);
+        self.current_palette.accent = lerp_oklab(self.current_palette.accent, t_acc, k);
+    }
+
+    fn build_stage_params(&self, sig: &SignalSnapshot, seg_id: &str, time: f32, dt: f32) -> StageRenderParams {
+        let scene = &self.reconciler.scene;
+        let bg = scene.base_layers.first();
+        let bg_id = bg.map(|l| l.id.as_str()).unwrap_or("bg");
+        let bg_type = bg.map(|l| l.layer_type.as_str()).unwrap_or("aurora_field");
+        let bg_mode = match bg_type {
+            "ink_bleed" => 1,
+            "prism_gradient" => 2,
+            _ => 0,
+        };
+
+        let fgs = if scene.base_layers.len() > 1 {
+            &scene.base_layers[1..]
+        } else {
+            &[]
+        };
+        let has_halo = fgs.iter().any(|l| l.layer_type == "halo_ring");
+        let has_orbital = fgs.iter().any(|l| l.layer_type == "orbital_lines");
+        let has_ribbon = fgs.iter().any(|l| l.layer_type == "silk_ribbon");
+        let has_starfield = fgs.iter().any(|l| l.layer_type == "starfield_depth");
+        let p_layer = fgs.iter().find(|l| l.layer_type == "particle_drift");
+        let force_mode = p_layer
+            .and_then(|l| l.init.get("force_mode"))
+            .and_then(|v| v.as_str())
+            .map(|s| match s {
+                "embers" => 1,
+                "rain" => 2,
+                _ => 0,
+            })
+            .unwrap_or(0);
+
+        let speed = self.reconciler.eval_param(seg_id, bg_id, bg_type, "speed", sig, time, dt);
+        let turbulence = self.reconciler.eval_param(seg_id, bg_id, bg_type, "turbulence", sig, time, dt);
+        let brightness = self.reconciler.eval_param(seg_id, bg_id, bg_type, "brightness", sig, time, dt);
+
+        let (active_ratio, particle_size, swirl) = if let Some(pl) = p_layer {
+            (
+                self.reconciler.eval_param(seg_id, &pl.id, "particle_drift", "active_ratio", sig, time, dt),
+                self.reconciler.eval_param(seg_id, &pl.id, "particle_drift", "size", sig, time, dt),
+                self.reconciler.eval_param(seg_id, &pl.id, "particle_drift", "swirl", sig, time, dt),
+            )
+        } else {
+            (0.45, 1.4, 0.45)
+        };
+
+        StageRenderParams {
+            bg_mode,
+            force_mode,
+            has_halo,
+            has_orbital,
+            has_ribbon,
+            has_starfield,
+            has_particles: p_layer.is_some() && !self.effective_reduce_motion(),
+            speed,
+            turbulence,
+            brightness,
+            cue_pulse: self.cue_pulse,
+            active_ratio,
+            particle_size,
+            swirl,
+            burst_impulse: self.burst_impulse,
+            tier: self.governor.tier,
         }
     }
 }
@@ -147,8 +1103,8 @@ impl ApplicationHandler for LumaApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("Luma M0 — 初始化中...")
-            .with_inner_size(LogicalSize::new(1120.0, 680.0));
+            .with_title("Luma Music — EFX Intelligent Stage")
+            .with_inner_size(LogicalSize::new(1160.0, 720.0));
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -160,27 +1116,51 @@ impl ApplicationHandler for LumaApp {
         };
 
         if let Ok(handle) = window.window_handle() {
-            if let RawWindowHandle::Win32(win32) = handle.as_raw() {
-                enable_dark_titlebar(win32.hwnd.get());
+            if let RawWindowHandle::Win32(win32_h) = handle.as_raw() {
+                self.hwnd = win32_h.hwnd.get();
+                win32::apply_dwm_style(self.hwnd, true, false);
+                win32::register_global_hotkeys(self.hwnd);
+                win32::install_tray_icon(self.hwnd, "Luma Music — EFX Stage");
             }
         }
 
-        match GfxStage::new(Arc::clone(&window)) {
-            Ok(stage) => self.gfx = Some(stage),
-            Err(e) => {
-                eprintln!("[Luma] 初始化 GPU 舞台失败: {e}");
-                event_loop.exit();
-                return;
+        let sz = window.inner_size();
+        self.rasterizer.resize(sz.width, sz.height);
+
+        if !self.config.pure_mode {
+            let pdir = self.paths.primitives_dir();
+            match GfxStage::new(Arc::clone(&window), self.governor.tier, Some(&pdir)) {
+                Ok(stage) => self.gfx = Some(stage),
+                Err(e) => {
+                    eprintln!("[Luma] GPU 初始化失败，自动降级纯净 CPU 渲染模式: {e}");
+                    self.config.pure_mode = true;
+                }
             }
         }
 
-        match AudioEngine::start(self.initial_file.take()) {
-            Ok(engine) => self.audio = Some(engine),
-            Err(e) => eprintln!("[Luma] 音频启动失败（继续以纯视觉模式运行）: {e}"),
+        let default_dev_off = self.config.av_offset_for("Default Audio Device");
+        match AudioEngine::start(self.config.volume, default_dev_off) {
+            Ok(engine) => {
+                let real_dev = engine.shared.device_name();
+                let real_off = self.config.av_offset_for(&real_dev);
+                engine.shared.av_offset_ms.store(real_off, Ordering::Relaxed);
+                engine
+                    .shared
+                    .fft_enabled
+                    .store(!self.config.pure_mode, Ordering::Relaxed);
+                self.audio = Some(engine);
+            }
+            Err(e) => eprintln!("[Luma] 音频引擎启动失败: {e}"),
         }
 
         self.window = Some(window);
-        self.update_title();
+
+        if !self.initial_inputs.is_empty() {
+            let paths = std::mem::take(&mut self.initial_inputs);
+            self.ingest_paths(paths);
+        } else if !self.queue.tracks.is_empty() {
+            self.play_current_track(false, None);
+        }
     }
 
     fn window_event(
@@ -190,85 +1170,468 @@ impl ApplicationHandler for LumaApp {
         event: WindowEvent,
     ) {
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.shutdown(event_loop);
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.modifiers = m.state();
+            }
             WindowEvent::Resized(new_size) => {
                 self.minimized = new_size.width == 0 || new_size.height == 0;
+                if let Some(audio) = &self.audio {
+                    audio
+                        .shared
+                        .fft_enabled
+                        .store(!self.minimized && !self.config.pure_mode, Ordering::Relaxed);
+                }
                 if !self.minimized {
+                    self.rasterizer.resize(new_size.width, new_size.height);
                     if let Some(gfx) = &mut self.gfx {
-                        gfx.resize(new_size);
+                        gfx.resize(new_size, self.governor.tier);
                     }
+                    self.ui_dirty = true;
                 }
             }
             WindowEvent::DroppedFile(path) => {
-                if let Some(audio) = &self.audio {
-                    audio.load_file(path);
+                self.ingest_paths(vec![path]);
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_pos = (position.x as f32, position.y as f32);
+                self.last_mouse_move = Instant::now();
+                self.ui_dirty = true;
+            }
+            WindowEvent::MouseWheel { delta, .. } if self.show_library => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(p) => p.y as f32 / 32.0,
+                };
+                if dy < 0.0 {
+                    let max_scroll = self.queue.tracks.len().saturating_sub(1);
+                    self.library_scroll = (self.library_scroll + 2).min(max_scroll);
+                } else if dy > 0.0 {
+                    self.library_scroll = self.library_scroll.saturating_sub(2);
+                }
+                self.ui_dirty = true;
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.last_mouse_move = Instant::now();
+                let (mx, my) = self.cursor_pos;
+                if let Some(hit) = self.hit_zones.iter().rev().find(|h| h.contains(mx, my)).cloned() {
+                    self.handle_ui_action(hit.action);
                 }
             }
+            WindowEvent::Ime(ime) if self.show_mood_input => {
+                match ime {
+                    Ime::Preedit(text, _) => self.ime_preedit = text,
+                    Ime::Commit(text) => {
+                        self.ime_preedit.clear();
+                        self.mood_text.push_str(&text);
+                    }
+                    _ => {}
+                }
+                self.ui_dirty = true;
+            }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+                self.last_mouse_move = Instant::now();
+                // 灵感输入框激活时优先处理文本与回车
+                if self.show_mood_input {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        match code {
+                            KeyCode::Enter => {
+                                self.handle_ui_action(UiAction::RegenerateLlm);
+                                return;
+                            }
+                            KeyCode::Escape => {
+                                self.show_mood_input = false;
+                                if let Some(w) = &self.window {
+                                    w.set_ime_allowed(false);
+                                }
+                                self.ui_dirty = true;
+                                return;
+                            }
+                            KeyCode::Backspace => {
+                                self.mood_text.pop();
+                                self.ui_dirty = true;
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(txt) = &event.text {
+                        let s = txt.as_str();
+                        if !s.chars().any(|c| c.is_control()) {
+                            self.mood_text.push_str(s);
+                            self.ui_dirty = true;
+                        }
+                    }
+                    return;
+                }
+
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
-                        KeyCode::Space => {
-                            if let Some(audio) = &self.audio {
-                                audio.toggle_pause();
+                        KeyCode::Space | KeyCode::MediaPlayPause => {
+                            self.handle_ui_action(UiAction::TogglePlay)
+                        }
+                        KeyCode::MediaTrackNext => self.handle_ui_action(UiAction::NextTrack),
+                        KeyCode::MediaTrackPrevious => self.handle_ui_action(UiAction::PrevTrack),
+                        KeyCode::ArrowRight => {
+                            if self.modifiers.shift_key() {
+                                if let Some(audio) = &self.audio {
+                                    let t = audio.shared.audible_time_ms() + 10_000;
+                                    audio.send(AudioCommand::SeekMs(t));
+                                }
+                            } else {
+                                self.handle_ui_action(UiAction::NextTrack);
                             }
                         }
+                        KeyCode::ArrowLeft => {
+                            if self.modifiers.shift_key() {
+                                if let Some(audio) = &self.audio {
+                                    let t = audio.shared.audible_time_ms().saturating_sub(10_000);
+                                    audio.send(AudioCommand::SeekMs(t));
+                                }
+                            } else {
+                                self.handle_ui_action(UiAction::PrevTrack);
+                            }
+                        }
+                        KeyCode::ArrowUp => {
+                            let pct = ((self.config.volume + 0.05) * 100.0).round() as u32;
+                            self.handle_ui_action(UiAction::SetVolume(pct.min(100)));
+                        }
+                        KeyCode::ArrowDown => {
+                            let pct = ((self.config.volume - 0.05).max(0.0) * 100.0).round() as u32;
+                            self.handle_ui_action(UiAction::SetVolume(pct));
+                        }
+                        KeyCode::KeyO => {
+                            if self.modifiers.shift_key() {
+                                self.handle_ui_action(UiAction::OpenFolder);
+                            } else {
+                                self.handle_ui_action(UiAction::OpenFiles);
+                            }
+                        }
+                        KeyCode::KeyP => self.handle_ui_action(UiAction::TogglePureMode),
+                        KeyCode::KeyB => self.handle_ui_action(UiAction::ToggleMiniBar),
+                        KeyCode::KeyT => self.handle_ui_action(UiAction::ToggleDesktopLyrics),
+                        KeyCode::KeyL => self.handle_ui_action(UiAction::ToggleLibraryDrawer),
+                        KeyCode::KeyS => self.handle_ui_action(UiAction::ToggleSettingsDrawer),
+                        KeyCode::KeyI => self.handle_ui_action(UiAction::ToggleMoodInput),
+                        KeyCode::KeyR => self.handle_ui_action(UiAction::RegenerateLlm),
                         KeyCode::KeyM => {
                             if let Some(audio) = &self.audio {
-                                audio.use_synth();
+                                audio.send(AudioCommand::UseSynth);
                             }
                         }
+                        KeyCode::BracketLeft => self.handle_ui_action(UiAction::AdjustAvOffset(-20)),
+                        KeyCode::BracketRight => self.handle_ui_action(UiAction::AdjustAvOffset(20)),
                         KeyCode::F3 => {
                             self.show_hud = !self.show_hud;
-                            self.update_title();
+                            self.ui_dirty = true;
                         }
-                        KeyCode::Digit1 => self.palette_idx = 0,
-                        KeyCode::Digit2 => self.palette_idx = 1,
-                        KeyCode::Digit3 => self.palette_idx = 2,
-                        KeyCode::Digit4 => self.palette_idx = 3,
-                        KeyCode::Escape => event_loop.exit(),
+                        KeyCode::F4 => {
+                            if let Some(rec) = self.sigrec_active.take() {
+                                let dir = self.paths.root.join("recordings");
+                                let _ = fs::create_dir_all(&dir);
+                                let out = dir.join(format!("{}.sigrec", rec.track_id));
+                                let n = rec.frames.len();
+                                if rec.save(&out).is_ok() {
+                                    self.set_toast(format!("已保存 .sigrec ({n} 帧): {}", out.display()));
+                                }
+                            } else {
+                                let tid = self
+                                    .queue
+                                    .current()
+                                    .map(|t| t.track_id.clone())
+                                    .unwrap_or_else(|| "synth".into());
+                                self.sigrec_active = Some(SignalRecording {
+                                    track_id: tid,
+                                    frames: Vec::new(),
+                                });
+                                self.set_toast("开始录制 .sigrec 信号帧（再按 F4 停止并保存）");
+                            }
+                        }
+                        KeyCode::Digit1 | KeyCode::Digit2 | KeyCode::Digit3 | KeyCode::Digit4 => {
+                            let idx = match code {
+                                KeyCode::Digit1 => 0,
+                                KeyCode::Digit2 => 1,
+                                KeyCode::Digit3 => 2,
+                                _ => 18, // 4 键快速预览浅色宣纸色板 paper_sumi_light
+                            };
+                            let pal = &CURATED_PALETTES[idx];
+                            self.reconciler.scene.theme.palette.id = pal.id.into();
+                            self.reconciler.scene.theme.surface_mode = pal.surface;
+                            self.ui_dirty = true;
+                        }
+                        KeyCode::Escape => {
+                            self.shutdown(event_loop);
+                        }
                         _ => {}
                     }
                 }
             }
             WindowEvent::RedrawRequested => {
-                // 最小化时跳过渲染与提交，GPU 占用归零（v1.2 硬优化）
-                if self.minimized {
-                    return;
+                self.poll_background_messages();
+
+                // 自动化冒烟测试退出检查（--smoke-test=3）
+                if let Some(limit) = self.smoke_exit_secs {
+                    if self.start_time.elapsed().as_secs_f32() >= limit {
+                        let (priv_mb, ws_mb) = win32::query_memory_mb();
+                        println!(
+                            "LUMA_SMOKE_OK fps={:.1} submit_ms={:.2} priv_mb={:.1} ws_mb={:.1} underruns={} pure={}",
+                            self.telemetry.fps_ema,
+                            self.telemetry.submit_ms_ema,
+                            priv_mb,
+                            ws_mb,
+                            self.telemetry.underruns(),
+                            self.config.pure_mode
+                        );
+                        self.shutdown(event_loop);
+                        return;
+                    }
                 }
+
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.1);
                 self.last_frame = now;
                 let elapsed = now.duration_since(self.start_time).as_secs_f32();
 
-                let raw = self
+                if now.duration_since(self.last_power_check) >= Duration::from_secs(5) {
+                    self.last_power_check = now;
+                    self.on_battery = win32::is_on_battery();
+                }
+
+                let paused = self
+                    .audio
+                    .as_ref()
+                    .map(|a| a.shared.paused.load(Ordering::Relaxed))
+                    .unwrap_or(false);
+                let target_fps = self.governor.tick(
+                    dt,
+                    self.telemetry.submit_ms_ema,
+                    self.on_battery,
+                    self.minimized,
+                    paused,
+                    self.smooth.energy.value,
+                );
+                if target_fps == 0 {
+                    // 最小化或深度待机：零 GPU 提交、零 Present
+                    thread::sleep(Duration::from_millis(40));
+                    return;
+                }
+
+                // 自动隐藏控制栏逻辑（鼠标静止 2.5s 淡出）
+                let idle_s = now.duration_since(self.last_mouse_move).as_secs_f32();
+                let target_ctrl_a = if idle_s > 2.5 { 0.0 } else { 1.0 };
+                let prev_a = self.controls_alpha;
+                self.controls_alpha += (target_ctrl_a - self.controls_alpha) * (1.0 - (-dt * 12.0).exp());
+                if (self.controls_alpha - prev_a).abs() > 0.015 {
+                    self.ui_dirty = true;
+                }
+
+                // 读取可闻时间与双轨 SignalBus
+                let pos_ms = self
+                    .audio
+                    .as_ref()
+                    .map(|a| a.shared.audible_time_ms())
+                    .unwrap_or(0);
+                let mut raw = self
                     .audio
                     .as_ref()
                     .map(|a| a.shared.snapshot())
                     .unwrap_or_default();
-                let sig = self.smooth.step(raw, dt);
-                self.blend_palette(dt);
-
-                if let Some(gfx) = &mut self.gfx {
-                    let t0 = Instant::now();
-                    match gfx.render(elapsed, dt, &sig, &self.current_palette) {
-                        Ok(()) => {
-                            let submit_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                            self.telemetry.record_frame(dt, submit_ms);
-                        }
-                        Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
-                            gfx.reconfigure();
-                        }
-                        Err(wgpu::SurfaceError::OutOfMemory) => {
-                            eprintln!("[Luma GFX] 显存不足，退出。");
-                            event_loop.exit();
-                        }
-                        Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
+                if let Some(ana) = &self.current_analysis {
+                    ana.sample_at(pos_ms, &mut raw);
+                }
+                let (active_lyric_idx, line_prog, word_prog, norm_line) =
+                    self.current_lyrics.query(pos_ms, self.config.lyric_offset_ms);
+                raw.line_progress = line_prog;
+                raw.word_progress = word_prog;
+                raw.lyric_line_norm = norm_line;
+                let sig = self.smooth.step(raw, dt, self.effective_reduce_motion());
+                if let Some(rec) = &mut self.sigrec_active {
+                    if rec.frames.len() < 60 * 600 {
+                        rec.frames.push(sig);
                     }
                 }
 
-                if now.duration_since(self.last_hud_update).as_millis() >= 500 {
-                    self.last_hud_update = now;
-                    self.update_title();
+                // 触发歌词/段落 Cues（经 WCAG 2.3.1 闪烁预算检查）
+                let now_ms = (elapsed * 1000.0) as u64;
+                let bpm = self
+                    .current_analysis
+                    .as_ref()
+                    .map(|a| a.bpm)
+                    .unwrap_or(100.0);
+                let beat_ms = (60_000.0 / bpm.max(40.0)) as i64;
+                let cues_snapshot = self.reconciler.scene.cues.clone();
+                for (ci, cue) in cues_snapshot.iter().enumerate() {
+                    if self.fired_cues.contains(&ci) {
+                        continue;
+                    }
+                    let trigger_ms = cue.anchor.line.and_then(|li| {
+                        self.current_lyrics.lines.get(li).map(|l| {
+                            (l.time_ms as i64 + cue.anchor.beat_offset as i64 * beat_ms).max(0) as u64
+                        })
+                    });
+                    if let Some(tms) = trigger_ms {
+                        if pos_ms >= tms && pos_ms < tms + 900 {
+                            self.fired_cues.insert(ci);
+                            if cue.action == CueAction::EchoWord && !cue.text.is_empty() {
+                                let dur = Duration::from_millis((cue.duration_beats as u64 * beat_ms as u64).clamp(1500, 7000));
+                                self.active_echo = Some((cue.text.clone(), now + dur));
+                                self.ui_dirty = true;
+                            } else if self.governor.allow_flash(now_ms, self.effective_reduce_motion()) {
+                                self.cue_pulse = self.cue_pulse.max(cue.strength);
+                                if cue.action == CueAction::Burst {
+                                    self.burst_impulse = self.burst_impulse.max(cue.strength);
+                                }
+                            }
+                        }
+                    }
+                }
+                self.cue_pulse *= (-dt * 2.4).exp();
+                self.burst_impulse *= (-dt * 4.5).exp();
+                if let Some((_, until)) = &self.active_echo {
+                    if now > *until {
+                        self.active_echo = None;
+                        self.ui_dirty = true;
+                    }
+                }
+                if let Some((_, until)) = &self.toast {
+                    if now > *until {
+                        self.toast = None;
+                        self.ui_dirty = true;
+                    }
+                }
+
+                self.blend_palette_oklab(dt);
+
+                // 定期刷新 UI 脏帧（进度条/逐字涂抹/F3 HUD，控制 CPU 占用极低）
+                let ui_interval_ms = if self.config.pure_mode { 250 } else { 80 };
+                if self.ui_dirty || now.duration_since(self.last_ui_refresh).as_millis() >= ui_interval_ms {
+                    self.last_ui_refresh = now;
+                    self.ui_dirty = false;
+                    let (priv_mb, ws_mb) = win32::query_memory_mb();
+                    let cur_track = self.queue.current();
+                    let title = cur_track.map(|t| t.title.as_str()).unwrap_or("Synth Demo (120 BPM)");
+                    let artist = cur_track
+                        .map(|t| t.artist.as_str())
+                        .unwrap_or("Luma Built-in Test Source");
+                    let fmt_badge = cur_track.map(|t| t.format_label.as_str()).unwrap_or("SYNTH · 48kHz");
+                    let dur_ms = cur_track.map(|t| t.duration_ms).unwrap_or(0);
+                    let dev_name = self
+                        .audio
+                        .as_ref()
+                        .map(|a| a.shared.device_name())
+                        .unwrap_or_default();
+                    let echo_ref = self.active_echo.as_ref().map(|(s, _)| (s.as_str(), 1.0f32));
+                    let toast_ref = self.toast.as_ref().map(|(s, _)| s.as_str());
+
+                    let inp = UiFrameInput {
+                        width: self.rasterizer.width as f32,
+                        height: self.rasterizer.height as f32,
+                        window_mode: self.window_mode,
+                        pure_mode: self.config.pure_mode,
+                        paused,
+                        controls_alpha: self.controls_alpha,
+                        show_hud: self.show_hud,
+                        show_library: self.show_library,
+                        show_settings: self.show_settings,
+                        show_mood_input: self.show_mood_input,
+                        mood_text: &self.mood_text,
+                        ime_preedit: &self.ime_preedit,
+                        library_scroll: self.library_scroll,
+                        queue: &self.queue,
+                        track_title: title,
+                        track_artist: artist,
+                        format_badge: fmt_badge,
+                        duration_ms: dur_ms,
+                        position_ms: pos_ms,
+                        lyrics: &self.current_lyrics,
+                        active_lyric_idx,
+                        word_progress: word_prog,
+                        active_echo_word: echo_ref,
+                        cover: self.current_cover.as_ref(),
+                        scene: &self.reconciler.scene,
+                        palette: &self.current_palette,
+                        signal: &sig,
+                        config: &self.config,
+                        ledger: &self.ledger,
+                        quality_tier: self.governor.tier,
+                        fps_ema: self.telemetry.fps_ema,
+                        submit_ms: self.telemetry.submit_ms_ema,
+                        mem_private_mb: priv_mb,
+                        mem_ws_mb: ws_mb,
+                        underruns: self.telemetry.underruns(),
+                        flicker_blocks: self.governor.flicker_interventions,
+                        status_toast: toast_ref,
+                        device_name: &dev_name,
+                    };
+
+                    let out = build_ui_display_list(&inp, &mut self.display_list);
+                    self.hit_zones = out.hits;
+
+                    let clear_rgba = if self.config.pure_mode {
+                        if self.current_palette.surface == SurfaceMode::Light {
+                            [246, 244, 239, 255]
+                        } else {
+                            [13, 14, 17, 255]
+                        }
+                    } else {
+                        [0, 0, 0, 0]
+                    };
+                    self.rasterizer.rasterize(&self.display_list, clear_rgba);
+
+                    if let Some(gfx) = &self.gfx {
+                        gfx.upload_ui_rgba(
+                            self.rasterizer.width,
+                            self.rasterizer.height,
+                            &self.rasterizer.rgba,
+                        );
+                    } else {
+                        self.rasterizer.present_to_hwnd(self.hwnd);
+                    }
+                }
+
+                // 沉浸模式：渲染 6 槽位线性 HDR GPU 舞台
+                if !self.config.pure_mode {
+                    let seg_id = self
+                        .current_analysis
+                        .as_ref()
+                        .map(|a| a.current_segment_id(pos_ms))
+                        .unwrap_or("intro")
+                        .to_string();
+                    let params = self.build_stage_params(&sig, &seg_id, elapsed, dt);
+                    if let Some(gfx) = &mut self.gfx {
+                        let t0 = Instant::now();
+                        match gfx.render(elapsed, dt, &sig, &self.current_palette, &params) {
+                            Ok(()) => {
+                                self.telemetry.record_frame(dt, t0.elapsed().as_secs_f32() * 1000.0);
+                            }
+                            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                                gfx.reconfigure(self.governor.tier);
+                            }
+                            Err(wgpu::SurfaceError::OutOfMemory) => {
+                                self.config.pure_mode = true;
+                                self.gfx = None;
+                                self.set_toast("显存不足，已自动降级至纯净模式");
+                            }
+                            Err(wgpu::SurfaceError::Timeout | wgpu::SurfaceError::Other) => {}
+                        }
+                    }
+                } else {
+                    self.telemetry.record_frame(dt, 0.05);
+                }
+
+                // 按 Resource Governor 目标帧率节流（防止高刷屏空跑 200+ FPS 消耗核显功耗）
+                if target_fps > 0 {
+                    let budget = Duration::from_secs_f32(1.0 / target_fps as f32);
+                    let used = now.elapsed();
+                    if budget > used {
+                        thread::sleep(budget - used);
+                    }
                 }
             }
             _ => {}
@@ -277,15 +1640,443 @@ impl ApplicationHandler for LumaApp {
 
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if !self.minimized {
-            if let Some(window) = &self.window {
-                window.request_redraw();
+            if let Some(w) = &self.window {
+                w.request_redraw();
             }
         }
     }
 }
 
+/// 专职 LLM & Cache 后台线程（支持两段式离线分析、专辑主题、流式 NDJSON、修复重试、本地 llama-server 边车与更新检查）。
+fn director_worker(
+    rx: Receiver<DirectorJob>,
+    tx: Sender<DirectorMsg>,
+    cache: Arc<CacheManager>,
+    paths: AppPaths,
+) {
+    let mut ledger = TokenLedger::load(&paths.ledger_file());
+
+    while let Ok(job) = rx.recv() {
+        match job {
+            DirectorJob::CheckUpdates => match check_github_latest_release(APP_VERSION) {
+                Ok(Some(rel)) => {
+                    let _ = tx.send(DirectorMsg::Toast(format!(
+                        "发现新版本 {} ({})",
+                        rel.tag_name, rel.html_url
+                    )));
+                }
+                Ok(None) => {
+                    let _ = tx.send(DirectorMsg::Toast(format!("当前已是最新版本 v{APP_VERSION}")));
+                }
+                Err(e) => {
+                    let _ = tx.send(DirectorMsg::Toast(e));
+                }
+            },
+            DirectorJob::DirectTrack(job_box) => {
+                let DirectTrackJob {
+                    epoch,
+                    track,
+                    raw_lrc,
+                    mut lyrics,
+                    cover_palette,
+                    custom_mood,
+                    force_regenerate,
+                    config,
+                    api_key,
+                    max_particles,
+                    is_prefetch,
+                } = *job_box;
+                // 1. 离线两段式预分析（永久写入 analysis/<track_id>.bin）
+                let analysis = if let Some(cached) = cache.load_analysis(&track.track_id) {
+                    cached
+                } else {
+                    let l_pairs: Vec<(u64, &str)> = lyrics
+                        .clean_lines_for_llm()
+                        .into_iter()
+                        .map(|(_, ms, t)| (ms, t))
+                        .collect();
+                    match analyze_track_offline(&track, &l_pairs) {
+                        Ok(ana) => {
+                            cache.save_analysis(&ana);
+                            ana
+                        }
+                        Err(_) => continue,
+                    }
+                };
+
+                // 用离线 onset 精修逐字估算并回传主线程
+                if !raw_lrc.is_empty() && !lyrics.has_word_timings {
+                    lyrics = parse_lrc(&raw_lrc, analysis.duration_ms, &analysis.onset_times_ms);
+                }
+                if !is_prefetch {
+                    let _ = tx.send(DirectorMsg::AnalysisReady {
+                        epoch,
+                        analysis: analysis.clone(),
+                        lyrics: lyrics.clone(),
+                    });
+                }
+
+                // 2. 查多版本场景缓存
+                let lhash = lyrics_content_hash(&raw_lrc);
+                if !force_regenerate && custom_mood.is_none() {
+                    if let Some(sc) = cache.load_best_scene(&track.track_id, &lhash) {
+                        if !is_prefetch {
+                            let _ = tx.send(DirectorMsg::CachedSceneHit { epoch, script: sc });
+                        }
+                        continue;
+                    }
+                }
+
+                if config.privacy_mode == PrivacyMode::Offline
+                    || matches!(config.director_mode, DirectorMode::LocalRule | DirectorMode::ManualPreset)
+                {
+                    continue;
+                }
+
+                // 3. 本地 llama.cpp 边车模式（用时拉起、用完即焚）
+                if config.director_mode == DirectorMode::LocalSidecar {
+                    if let (Some(bin), Some(gguf)) =
+                        (&config.local_llama_server_path, &config.local_gguf_model_path)
+                    {
+                        let prompt = build_dynamic_user_prompt(
+                            &track,
+                            &analysis,
+                            &lyrics,
+                            config.privacy_mode,
+                            None,
+                            cache.summarize_recent_feedback().as_deref(),
+                            custom_mood.as_deref(),
+                        );
+                        match run_local_llama_sidecar(bin, gguf, &prompt, &analysis) {
+                            Ok(sc) => {
+                                cache.save_scene_version(
+                                    &track.track_id,
+                                    &lhash,
+                                    "local-llama-sidecar",
+                                    2,
+                                    custom_mood,
+                                    sc.clone(),
+                                );
+                                if !is_prefetch {
+                                    let _ = tx.send(DirectorMsg::SidecarSceneReady {
+                                        epoch,
+                                        script: sc,
+                                        toast: "本地 LLM 边车生成完毕，进程已关闭释放内存".into(),
+                                    });
+                                }
+                            }
+                            Err(e) => {
+                                if !is_prefetch {
+                                    let _ = tx.send(DirectorMsg::Toast(format!("本地边车回退规则导演: {e}")));
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+
+                // 4. 云端流式 NDJSON 导演（含预算上限 + 熔断器 + 专辑主题 + 修复重试）
+                let Some(key) = api_key else { continue };
+                if let Err(budget_msg) = ledger.can_request(config.daily_track_budget) {
+                    if !is_prefetch {
+                        let _ = tx.send(DirectorMsg::Toast(budget_msg));
+                    }
+                    continue;
+                }
+
+                let cloud_cfg = CloudDirectorConfig {
+                    base_url: config.llm_base_url.clone(),
+                    api_key: key,
+                    model: config.llm_model.clone(),
+                    disable_thinking: config.llm_disable_thinking,
+                    timeout_secs: 15,
+                };
+
+                // 专辑级视觉统一
+                let album_theme: Option<AlbumTheme> = track.album_key().and_then(|akey| {
+                    if let Some(cached) = cache.load_album_theme(&akey) {
+                        Some(cached)
+                    } else if let Ok(gen) = generate_album_theme(
+                        &cloud_cfg,
+                        &akey,
+                        &track.album,
+                        &track.artist,
+                        track.genre.as_deref().unwrap_or("Unknown"),
+                    ) {
+                        cache.save_album_theme(&gen);
+                        Some(gen)
+                    } else {
+                        None
+                    }
+                });
+
+                let feedback = cache.summarize_recent_feedback();
+                let user_prompt = build_dynamic_user_prompt(
+                    &track,
+                    &analysis,
+                    &lyrics,
+                    config.privacy_mode,
+                    album_theme.as_ref(),
+                    feedback.as_deref(),
+                    custom_mood.as_deref(),
+                );
+
+                let baseline = generate_local_rule_scene(
+                    &track,
+                    &analysis,
+                    &lyrics,
+                    cover_palette,
+                    config.user_surface_pref == "light",
+                );
+                let ctx = SanitizeContext::from_track(&analysis, &lyrics, max_particles);
+                let mut local_rec = SceneReconciler::new(baseline);
+
+                let res = stream_ndjson_direct(&cloud_cfg, &user_prompt, |line| {
+                    if local_rec.apply_ndjson_line(line, &ctx) && !is_prefetch {
+                        let _ = tx.send(DirectorMsg::StreamLine {
+                            epoch,
+                            line: line.to_string(),
+                        });
+                    }
+                });
+
+                match res {
+                    Ok(mut stream_res) => {
+                        // 若首轮 0 条合法指令，自动触发一次低温修复重试
+                        if local_rec.report.accepted_ops == 0 {
+                            let err_notes = local_rec.report.notes.clone();
+                            if let Ok(repaired) = repair_ndjson_retry(
+                                &cloud_cfg,
+                                &user_prompt,
+                                &stream_res.raw_lines,
+                                &err_notes,
+                                |line| {
+                                    if local_rec.apply_ndjson_line(line, &ctx) && !is_prefetch {
+                                        let _ = tx.send(DirectorMsg::StreamLine {
+                                            epoch,
+                                            line: line.to_string(),
+                                        });
+                                    }
+                                },
+                            ) {
+                                stream_res = repaired;
+                            }
+                        }
+
+                        if local_rec.report.accepted_ops > 0 {
+                            ledger.record_success(
+                                stream_res.usage.prompt_tokens,
+                                stream_res.usage.cached_tokens,
+                                stream_res.usage.completion_tokens,
+                            );
+                            ledger.save(&paths.ledger_file());
+                            cache.save_scene_version(
+                                &track.track_id,
+                                &lhash,
+                                &config.llm_model,
+                                2,
+                                custom_mood,
+                                local_rec.scene,
+                            );
+                            let toast = format!(
+                                "{} 就绪 ({} ops · {}ms · cache {} tok)",
+                                config.llm_model,
+                                local_rec.report.accepted_ops,
+                                stream_res.usage.total_ms,
+                                stream_res.usage.cached_tokens
+                            );
+                            let _ = tx.send(DirectorMsg::StreamFinished {
+                                epoch,
+                                ledger: ledger.clone(),
+                                toast,
+                            });
+                        } else {
+                            ledger.record_failure();
+                            ledger.save(&paths.ledger_file());
+                            if !is_prefetch {
+                                let _ = tx.send(DirectorMsg::Toast(
+                                    "AI 输出未通过安全校验，继续使用本地规则导演".into(),
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        ledger.record_failure();
+                        ledger.save(&paths.ledger_file());
+                        if !is_prefetch {
+                            let _ = tx.send(DirectorMsg::Toast(format!("云端回退本地规则: {err}")));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 低优先级曲库扫描、文件夹实时监听（`notify`）与索引持久化线程。
+fn library_worker(rx: Receiver<LibraryJob>, tx: Sender<LibraryMsg>, paths: AppPaths) {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    win32::set_current_thread_below_normal();
+
+    let (watch_tx, watch_rx) = unbounded::<PathBuf>();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+        if let Ok(ev) = res {
+            if matches!(ev.kind, EventKind::Create(_)) {
+                for p in ev.paths {
+                    if p.is_file() {
+                        let _ = watch_tx.send(p);
+                    }
+                }
+            }
+        }
+    })
+    .ok();
+
+    let mut watched_dirs: HashSet<PathBuf> = HashSet::new();
+    if let Some(idx) = LibraryIndex::load(&paths.library_index()) {
+        if let Some(w) = watcher.as_mut() {
+            for r in idx.roots {
+                if r.is_dir() && w.watch(&r, RecursiveMode::Recursive).is_ok() {
+                    watched_dirs.insert(r);
+                }
+            }
+        }
+    }
+
+    loop {
+        crossbeam_channel::select! {
+            recv(rx) -> msg => {
+                let Ok(LibraryJob::ScanPaths(inputs)) = msg else { break };
+                if let Some(w) = watcher.as_mut() {
+                    for p in &inputs {
+                        if p.is_dir() && !watched_dirs.contains(p) && w.watch(p, RecursiveMode::Recursive).is_ok() {
+                            watched_dirs.insert(p.clone());
+                        }
+                    }
+                }
+                let tracks = scan_paths_for_tracks(&inputs);
+                persist_and_emit(&paths, &inputs, tracks, &tx);
+            }
+            recv(watch_rx) -> msg => {
+                if let Ok(new_file) = msg {
+                    let tracks = scan_paths_for_tracks(std::slice::from_ref(&new_file));
+                    if !tracks.is_empty() {
+                        persist_and_emit(&paths, &[], tracks, &tx);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn persist_and_emit(
+    paths: &AppPaths,
+    inputs: &[PathBuf],
+    tracks: Vec<TrackEntry>,
+    tx: &Sender<LibraryMsg>,
+) {
+    if !tracks.is_empty() {
+        let mut idx = LibraryIndex::load(&paths.library_index()).unwrap_or(LibraryIndex {
+            version: LibraryIndex::CURRENT_VERSION,
+            roots: Vec::new(),
+            tracks: Vec::new(),
+        });
+        for p in inputs {
+            if p.is_dir() && !idx.roots.contains(p) {
+                idx.roots.push(p.clone());
+            }
+        }
+        for t in &tracks {
+            if !idx.tracks.iter().any(|e| e.track_id == t.track_id) {
+                idx.tracks.push(t.clone());
+            }
+        }
+        let _ = idx.save_atomic(&paths.library_index());
+    }
+    let _ = tx.send(LibraryMsg::TracksScanned(tracks));
+}
+
+fn default_synth_scene() -> SceneScript {
+    use luma_core::{BaseLayer, BlendMode, PaletteSpec, SceneTheme, StageLayout, SCENE_SCRIPT_VERSION};
+    use std::collections::BTreeMap;
+    SceneScript {
+        version: SCENE_SCRIPT_VERSION,
+        source: "Local Rule Director".into(),
+        theme: SceneTheme {
+            surface_mode: SurfaceMode::Dark,
+            stage_layout: StageLayout::GalleryCenter,
+            mood: vec!["nocturnal".into(), "calm".into()],
+            palette: PaletteSpec {
+                id: "film_teal_amber".into(),
+                lightness_shift: 0.0,
+                temperature_shift: 0.0,
+                accent_chroma_scale: 1.0,
+            },
+            rationale: "胶片蓝金 · 极光与非对称光环".into(),
+        },
+        base_layers: vec![
+            BaseLayer {
+                id: "bg".into(),
+                layer_type: "aurora_field".into(),
+                blend: BlendMode::Normal,
+                opacity: 1.0,
+                init: BTreeMap::new(),
+                params: BTreeMap::new(),
+            },
+            BaseLayer {
+                id: "main".into(),
+                layer_type: "halo_ring".into(),
+                blend: BlendMode::Screen,
+                opacity: 0.9,
+                init: BTreeMap::new(),
+                params: BTreeMap::new(),
+            },
+            BaseLayer {
+                id: "particles".into(),
+                layer_type: "particle_drift".into(),
+                blend: BlendMode::Screen,
+                opacity: 0.8,
+                init: [("force_mode".into(), serde_json::json!("curl"))].into(),
+                params: BTreeMap::new(),
+            },
+        ],
+        timeline: vec![],
+        cues: vec![],
+    }
+}
+
 fn main() {
-    let initial_file = std::env::args().nth(1).map(PathBuf::from);
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from));
+    let paths = AppPaths::resolve(exe_dir.as_deref());
+    win32::install_panic_minidump_hook(paths.logs_dir());
+
+    let mut config = AppConfig::load(&paths.config_file());
+    let mut initial_inputs = Vec::new();
+    let mut smoke_exit_secs = None;
+
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        if let Some(secs) = arg.strip_prefix("--smoke-test=") {
+            smoke_exit_secs = secs.parse::<f32>().ok();
+        } else if arg == "--smoke-test" {
+            smoke_exit_secs = Some(3.0);
+        } else if arg == "--pure" {
+            config.pure_mode = true;
+        } else if arg == "--set-api-key" {
+            if let Some(key) = args.next() {
+                match win32::save_api_key(&paths.secrets_file(), &key) {
+                    Ok(()) => println!("[Luma] API Key 已通过 Windows DPAPI 加密写入本机密钥文件。"),
+                    Err(e) => eprintln!("[Luma] 保存 API Key 失败: {e}"),
+                }
+                return;
+            }
+        } else {
+            initial_inputs.push(PathBuf::from(arg));
+        }
+    }
+
     let event_loop = match EventLoop::new() {
         Ok(el) => el,
         Err(e) => {
@@ -294,7 +2085,8 @@ fn main() {
         }
     };
     event_loop.set_control_flow(ControlFlow::Poll);
-    let mut app = LumaApp::new(initial_file);
+
+    let mut app = LumaApp::new(paths, config, initial_inputs, smoke_exit_secs);
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[Luma] 事件循环异常退出: {e}");
     }

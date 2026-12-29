@@ -1,12 +1,14 @@
-//! wgpu 线性 HDR 舞台渲染器（M0 Spike）：
-//! - 离屏 `Rgba16Float` HDR 场景缓冲（Slot 0/2 合成）
-//! - `AgX` Tone Mapping + 胶片噪点防色带输出至窗口交换链
-//! - 自动处理 `SurfaceError::Lost` / `Outdated` 重建，每帧仅上传 1 个 128B Uniform 块
+//! 6 槽位线性 HDR wgpu 渲染管线（支持 12 原语 + GPU Compute 粒子 + 半分辨率 Bloom +
+//! GPU 零 Readback 闪烁限制器 + AgX Tone Mapping + Slot 5 原生分辨率 DisplayList UI 叠层）。
 
 use bytemuck::{Pod, Zeroable};
-use luma_core::{CuratedPalette, SignalSnapshot};
+use luma_core::{CuratedPalette, QualityTier, SignalSnapshot, SurfaceMode};
+use std::path::Path;
 use std::sync::Arc;
+use wgpu::util::DeviceExt;
 use winit::window::Window;
+
+const MAX_PARTICLE_CAPACITY: u32 = 20_000;
 
 #[repr(C)]
 #[derive(Copy, Clone, Pod, Zeroable)]
@@ -14,12 +16,53 @@ struct StageUniforms {
     resolution: [f32; 2],
     time: f32,
     dt: f32,
-    audio_a: [f32; 4], // rms, bass, mid, high
-    audio_b: [f32; 4], // energy, centroid, flux, beat_env
+    audio_a: [f32; 4],
+    audio_b: [f32; 4],
     col_bg: [f32; 4],
     col_primary: [f32; 4],
     col_secondary: [f32; 4],
     col_accent: [f32; 4],
+    mode_flags: [f32; 4],      // bg_mode, is_light, bloom_on, force_mode
+    fg_flags: [f32; 4],        // halo, orbital, silk_ribbon, starfield
+    fx_params: [f32; 4],       // speed, turbulence, brightness, cue_pulse
+    particle_params: [f32; 4], // active_ratio, size, swirl, burst_impulse
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct GpuParticle {
+    pos: [f32; 2],
+    vel: [f32; 2],
+    meta: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Pod, Zeroable)]
+struct GpuFlickerState {
+    prev_luma: f32,
+    slew_gain: f32,
+    flash_count_1s: u32,
+    write_idx: u32,
+    history_times: [f32; 16],
+}
+
+pub struct StageRenderParams {
+    pub bg_mode: u32,        // 0=aurora_field, 1=ink_bleed, 2=prism_gradient
+    pub force_mode: u32,     // 0=curl, 1=embers, 2=rain
+    pub has_halo: bool,
+    pub has_orbital: bool,
+    pub has_ribbon: bool,
+    pub has_starfield: bool,
+    pub has_particles: bool,
+    pub speed: f32,
+    pub turbulence: f32,
+    pub brightness: f32,
+    pub cue_pulse: f32,
+    pub active_ratio: f32,
+    pub particle_size: f32,
+    pub swirl: f32,
+    pub burst_impulse: f32,
+    pub tier: QualityTier,
 }
 
 pub struct GfxStage {
@@ -28,27 +71,50 @@ pub struct GfxStage {
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
     size: winit::dpi::PhysicalSize<u32>,
+    bg_scale: f32,
     uniform_buf: wgpu::Buffer,
-    scene_pipeline: wgpu::RenderPipeline,
-    present_pipeline: wgpu::RenderPipeline,
-    present_bgl: wgpu::BindGroupLayout,
-    scene_bg: wgpu::BindGroup,
-    present_bg: wgpu::BindGroup,
-    hdr_view: wgpu::TextureView,
+    _particle_buf: wgpu::Buffer,
+    flicker_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+
+    scene_pipeline: wgpu::RenderPipeline,
+    particle_compute_pipeline: wgpu::ComputePipeline,
+    particle_render_pipeline: wgpu::RenderPipeline,
+    bloom_pipeline: wgpu::RenderPipeline,
+    flicker_compute_pipeline: wgpu::ComputePipeline,
+    present_pipeline: wgpu::RenderPipeline,
+
+    bloom_bgl: wgpu::BindGroupLayout,
+    flicker_bgl: wgpu::BindGroupLayout,
+    present_bgl: wgpu::BindGroupLayout,
+
+    scene_bg: wgpu::BindGroup,
+    particle_cs_bg: wgpu::BindGroup,
+    particle_render_bg: wgpu::BindGroup,
+    bloom_bg: wgpu::BindGroup,
+    flicker_bg: wgpu::BindGroup,
+    present_bg: wgpu::BindGroup,
+
+    hdr_view: wgpu::TextureView,
+    bloom_view: wgpu::TextureView,
+    ui_tex: wgpu::Texture,
+    ui_view: wgpu::TextureView,
 }
 
 impl GfxStage {
-    pub fn new(window: Arc<Window>) -> Result<Self, String> {
+    pub fn new(
+        window: Arc<Window>,
+        tier: QualityTier,
+        primitives_dir: Option<&Path>,
+    ) -> Result<Self, String> {
         let size = window.inner_size();
         let width = size.width.max(1);
         let height = size.height.max(1);
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::DX12 | wgpu::Backends::VULKAN,
+            backends: wgpu::Backends::DX12,
             ..Default::default()
         });
-
         let surface = instance
             .create_surface(window)
             .map_err(|e| format!("创建 wgpu Surface 失败: {e}"))?;
@@ -60,15 +126,11 @@ impl GfxStage {
         }))
         .ok_or_else(|| "未找到兼容的 GPU 适配器".to_string())?;
 
-        let info = adapter.get_info();
-        eprintln!("[Luma GFX] Adapter: {} ({:?})", info.name, info.backend);
-
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
                 label: Some("luma-device"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::MemoryUsage,
             },
             None,
@@ -76,14 +138,13 @@ impl GfxStage {
         .map_err(|e| format!("请求 GPU 设备失败: {e}"))?;
 
         let caps = surface.get_capabilities(&adapter);
-        // 选用非 sRGB 表面格式，因为 present_fs 里的 AgX 曲线直接输出已编码的 sRGB 观感色值
         let surface_format = caps
             .formats
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
             .or_else(|| caps.formats.first().copied())
-            .ok_or_else(|| "交换链不支持任何像素格式".to_string())?;
+            .ok_or_else(|| "交换链不支持任何格式".to_string())?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -97,14 +158,35 @@ impl GfxStage {
                 .copied()
                 .unwrap_or(wgpu::CompositeAlphaMode::Opaque),
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&device, &config);
 
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("luma-stage-wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("stage.wgsl").into()),
-        });
+        // 支持外部 primitives/stage.wgsl 热加载（校验失败则无缝回退内置着色器，零崩溃）
+        let builtin_wgsl = include_str!("stage.wgsl");
+        let shader = primitives_dir
+            .map(|d| d.join("stage.wgsl"))
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .and_then(|custom_src| {
+                device.push_error_scope(wgpu::ErrorFilter::Validation);
+                let m = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("luma-custom-stage-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(custom_src.into()),
+                });
+                let err = pollster::block_on(device.pop_error_scope());
+                if err.is_none() {
+                    Some(m)
+                } else {
+                    eprintln!("[Luma] 外部 primitives/stage.wgsl 校验未通过，已安全回退内置着色器");
+                    None
+                }
+            })
+            .unwrap_or_else(|| {
+                device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("luma-6slot-stage-wgsl"),
+                    source: wgpu::ShaderSource::Wgsl(builtin_wgsl.into()),
+                })
+            });
 
         let uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("stage-uniforms"),
@@ -113,13 +195,49 @@ impl GfxStage {
             mapped_at_creation: false,
         });
 
+        // 初始化 GPU 显存粒子缓冲（纯确定性种子，零运行时堆搬运）
+        let mut init_particles = Vec::with_capacity(MAX_PARTICLE_CAPACITY as usize);
+        let mut rng = 0x51A7_9E37_u64;
+        let mut next_f = || -> f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            ((rng >> 40) as f32) / ((1u32 << 24) as f32)
+        };
+        for _ in 0..MAX_PARTICLE_CAPACITY {
+            init_particles.push(GpuParticle {
+                pos: [next_f() * 2.0 - 1.0, next_f() * 2.0 - 1.0],
+                vel: [(next_f() - 0.5) * 0.05, (next_f() - 0.5) * 0.05],
+                meta: [next_f(), 0.55 + next_f() * 1.1, 0.25 + next_f() * 0.65, 1.0],
+            });
+        }
+        let particle_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu-particles-storage"),
+            contents: bytemuck::cast_slice(&init_particles),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
+        let flicker_init = GpuFlickerState {
+            prev_luma: 0.15,
+            slew_gain: 1.0,
+            flash_count_1s: 0,
+            write_idx: 0,
+            history_times: [0.0; 16],
+        };
+        let flicker_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("gpu-flicker-state"),
+            contents: bytemuck::bytes_of(&flicker_init),
+            usage: wgpu::BufferUsages::STORAGE,
+        });
+
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("hdr-linear-sampler"),
+            label: Some("linear-sampler"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
 
+        // BindGroupLayouts
         let scene_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("scene-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -132,6 +250,127 @@ impl GfxStage {
                 },
                 count: None,
             }],
+        });
+
+        let particle_cs_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("particle-cs-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let particle_render_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("particle-render-bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX | wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::VERTEX,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Storage { read_only: true },
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+
+        let bloom_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("bloom-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+
+        let flicker_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("flicker-bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: false },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+            ],
         });
 
         let present_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -148,7 +387,7 @@ impl GfxStage {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 1,
+                    binding: 3,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: true },
@@ -158,22 +397,52 @@ impl GfxStage {
                     count: None,
                 },
                 wgpu::BindGroupLayoutEntry {
-                    binding: 2,
+                    binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Storage { read_only: true },
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
                     count: None,
                 },
             ],
         });
 
+        // Pipelines（启动时一次性全部预编译，运行时零卡顿）
         let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene-pipeline-layout"),
+            label: Some("scene-pl"),
             bind_group_layouts: &[&scene_bgl],
             push_constant_ranges: &[],
         });
-
         let scene_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("hdr-scene-pipeline"),
+            label: Some("scene-rp"),
             layout: Some(&scene_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -198,15 +467,106 @@ impl GfxStage {
             cache: None,
         });
 
-        let present_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("present-pipeline-layout"),
+        let particle_cs_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle-cs-pl"),
+            bind_group_layouts: &[&particle_cs_bgl],
+            push_constant_ranges: &[],
+        });
+        let particle_compute_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("particle-cp"),
+                layout: Some(&particle_cs_pl),
+                module: &shader,
+                entry_point: Some("particle_cs"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let particle_render_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("particle-render-pl"),
+            bind_group_layouts: &[&particle_render_bgl],
+            push_constant_ranges: &[],
+        });
+        let particle_render_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("particle-rp"),
+                layout: Some(&particle_render_pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("particle_vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("particle_fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        let bloom_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("bloom-pl"),
+            bind_group_layouts: &[&bloom_bgl],
+            push_constant_ranges: &[],
+        });
+        let bloom_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("bloom-rp"),
+            layout: Some(&bloom_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("fullscreen_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("bloom_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let flicker_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("flicker-pl"),
+            bind_group_layouts: &[&flicker_bgl],
+            push_constant_ranges: &[],
+        });
+        let flicker_compute_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("flicker-cp"),
+                layout: Some(&flicker_pl),
+                module: &shader,
+                entry_point: Some("flicker_cs"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
+
+        let present_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("present-pl"),
             bind_group_layouts: &[&present_bgl],
             push_constant_ranges: &[],
         });
-
         let present_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("agx-present-pipeline"),
-            layout: Some(&present_layout),
+            label: Some("present-rp"),
+            layout: Some(&present_pl),
             vertex: wgpu::VertexState {
                 module: &shader,
                 entry_point: Some("fullscreen_vs"),
@@ -238,9 +598,49 @@ impl GfxStage {
                 resource: uniform_buf.as_entire_binding(),
             }],
         });
+        let particle_cs_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle-cs-bg"),
+            layout: &particle_cs_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: particle_buf.as_entire_binding(),
+                },
+            ],
+        });
+        let particle_render_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("particle-render-bg"),
+            layout: &particle_render_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: particle_buf.as_entire_binding(),
+                },
+            ],
+        });
 
-        let (hdr_view, present_bg) =
-            Self::create_hdr_target(&device, &present_bgl, &uniform_buf, &sampler, width, height);
+        let bg_scale = tier.bg_scale();
+        let (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
+            Self::create_size_targets(
+                &device,
+                &bloom_bgl,
+                &flicker_bgl,
+                &present_bgl,
+                &uniform_buf,
+                &flicker_buf,
+                &sampler,
+                width,
+                height,
+                bg_scale,
+            );
 
         Ok(Self {
             surface,
@@ -248,28 +648,56 @@ impl GfxStage {
             queue,
             config,
             size,
+            bg_scale,
             uniform_buf,
+            _particle_buf: particle_buf,
+            flicker_buf,
+            sampler,
             scene_pipeline,
+            particle_compute_pipeline,
+            particle_render_pipeline,
+            bloom_pipeline,
+            flicker_compute_pipeline,
             present_pipeline,
+            bloom_bgl,
+            flicker_bgl,
             present_bgl,
             scene_bg,
+            particle_cs_bg,
+            particle_render_bg,
+            bloom_bg,
+            flicker_bg,
             present_bg,
             hdr_view,
-            sampler,
+            bloom_view,
+            ui_tex,
+            ui_view,
         })
     }
 
-    fn create_hdr_target(
+    #[allow(clippy::too_many_arguments)]
+    fn create_size_targets(
         device: &wgpu::Device,
+        bloom_bgl: &wgpu::BindGroupLayout,
+        flicker_bgl: &wgpu::BindGroupLayout,
         present_bgl: &wgpu::BindGroupLayout,
         uniform_buf: &wgpu::Buffer,
+        flicker_buf: &wgpu::Buffer,
         sampler: &wgpu::Sampler,
         width: u32,
         height: u32,
-    ) -> (wgpu::TextureView, wgpu::BindGroup) {
-        // v1.2 降采样优化：低频氛围/光环场景在 0.75x 线性 Rgba16Float 渲染，大幅降低核显填充率
-        let hdr_w = ((width as f32 * 0.75) as u32).max(1);
-        let hdr_h = ((height as f32 * 0.75) as u32).max(1);
+        bg_scale: f32,
+    ) -> (
+        wgpu::TextureView,
+        wgpu::TextureView,
+        wgpu::Texture,
+        wgpu::TextureView,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+        wgpu::BindGroup,
+    ) {
+        let hdr_w = ((width as f32 * bg_scale) as u32).max(16);
+        let hdr_h = ((height as f32 * bg_scale) as u32).max(16);
         let hdr_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hdr-scene-rgba16f"),
             size: wgpu::Extent3d {
@@ -285,6 +713,78 @@ impl GfxStage {
             view_formats: &[],
         });
         let hdr_view = hdr_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bloom_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr-bloom-half"),
+            size: wgpu::Extent3d {
+                width: (hdr_w / 2).max(8),
+                height: (hdr_h / 2).max(8),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bloom_view = bloom_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Slot 5: 1.0 原生分辨率 DisplayList UI & 歌词直通纹理
+        let ui_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("slot5-ui-rgba8"),
+            size: wgpu::Extent3d {
+                width: width.max(1),
+                height: height.max(1),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let ui_view = ui_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let bloom_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("bloom-bg"),
+            layout: bloom_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+
+        let flicker_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("flicker-bg"),
+            layout: flicker_bgl,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: uniform_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&hdr_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: flicker_buf.as_entire_binding(),
+                },
+            ],
+        });
+
         let present_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("present-bg"),
             layout: present_bgl,
@@ -294,36 +794,90 @@ impl GfxStage {
                     resource: uniform_buf.as_entire_binding(),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 1,
+                    binding: 3,
                     resource: wgpu::BindingResource::TextureView(&hdr_view),
                 },
                 wgpu::BindGroupEntry {
-                    binding: 2,
+                    binding: 4,
                     resource: wgpu::BindingResource::Sampler(sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(&bloom_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(&ui_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: flicker_buf.as_entire_binding(),
                 },
             ],
         });
-        (hdr_view, present_bg)
+
+        (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg)
     }
 
-    pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+    pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>, tier: QualityTier) {
         if new_size.width == 0 || new_size.height == 0 {
             return;
         }
         self.size = new_size;
+        self.bg_scale = tier.bg_scale();
         self.config.width = new_size.width;
         self.config.height = new_size.height;
         self.surface.configure(&self.device, &self.config);
-        let (hdr_view, present_bg) = Self::create_hdr_target(
-            &self.device,
-            &self.present_bgl,
-            &self.uniform_buf,
-            &self.sampler,
-            new_size.width,
-            new_size.height,
-        );
+        let (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
+            Self::create_size_targets(
+                &self.device,
+                &self.bloom_bgl,
+                &self.flicker_bgl,
+                &self.present_bgl,
+                &self.uniform_buf,
+                &self.flicker_buf,
+                &self.sampler,
+                new_size.width,
+                new_size.height,
+                self.bg_scale,
+            );
         self.hdr_view = hdr_view;
+        self.bloom_view = bloom_view;
+        self.ui_tex = ui_tex;
+        self.ui_view = ui_view;
+        self.bloom_bg = bloom_bg;
+        self.flicker_bg = flicker_bg;
         self.present_bg = present_bg;
+    }
+
+    /// 仅在 UI/歌词脏帧时上传 Slot 5 RGBA8 图层，避免每帧无谓带宽消耗。
+    pub fn upload_ui_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
+        if width != self.config.width || height != self.config.height {
+            return;
+        }
+        let expected = (width as usize) * (height as usize) * 4;
+        if rgba.len() < expected {
+            return;
+        }
+        self.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.ui_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &rgba[..expected],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(width * 4),
+                rows_per_image: Some(height),
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
     }
 
     pub fn render(
@@ -332,7 +886,15 @@ impl GfxStage {
         dt: f32,
         sig: &SignalSnapshot,
         palette: &CuratedPalette,
+        params: &StageRenderParams,
     ) -> Result<(), wgpu::SurfaceError> {
+        // 若资源治理器档位变更导致背景缩放比例变化，动态重建离屏缓冲
+        if (params.tier.bg_scale() - self.bg_scale).abs() > 0.01 {
+            let sz = self.size;
+            self.resize(sz, params.tier);
+        }
+
+        let is_light = if palette.surface == SurfaceMode::Light { 1.0 } else { 0.0 };
         let uniforms = StageUniforms {
             resolution: [self.config.width as f32, self.config.height as f32],
             time,
@@ -348,6 +910,25 @@ impl GfxStage {
                 1.0,
             ],
             col_accent: [palette.accent[0], palette.accent[1], palette.accent[2], 1.0],
+            mode_flags: [
+                params.bg_mode as f32,
+                is_light,
+                if params.tier.bloom_enabled() { 1.0 } else { 0.0 },
+                params.force_mode as f32,
+            ],
+            fg_flags: [
+                if params.has_halo { 1.0 } else { 0.0 },
+                if params.has_orbital { 1.0 } else { 0.0 },
+                if params.has_ribbon { 1.0 } else { 0.0 },
+                if params.has_starfield { 1.0 } else { 0.0 },
+            ],
+            fx_params: [params.speed, params.turbulence, params.brightness, params.cue_pulse],
+            particle_params: [
+                params.active_ratio,
+                params.particle_size,
+                params.swirl,
+                params.burst_impulse,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -360,10 +941,28 @@ impl GfxStage {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("luma-frame-encoder"),
+                label: Some("luma-6slot-encoder"),
             });
 
-        // Pass 1: 线性 Rgba16Float HDR 场景
+        let active_particles = if params.has_particles {
+            ((params.tier.max_particles() as f32 * params.active_ratio.clamp(0.05, 1.0)) as u32)
+                .min(MAX_PARTICLE_CAPACITY)
+        } else {
+            0
+        };
+
+        // Pass 1 (Compute): 更新显存粒子物理状态
+        if active_particles > 0 {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("particle-compute"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.particle_compute_pipeline);
+            cpass.set_bind_group(0, &self.particle_cs_bg, &[]);
+            cpass.dispatch_workgroups(active_particles.div_ceil(64), 1, 1);
+        }
+
+        // Pass 2 (Slot 0 + Slot 2): 线性 Rgba16Float HDR 场景 + GPU 粒子实例化叠加
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("hdr-scene-pass"),
@@ -382,9 +981,47 @@ impl GfxStage {
             rpass.set_pipeline(&self.scene_pipeline);
             rpass.set_bind_group(0, &self.scene_bg, &[]);
             rpass.draw(0..3, 0..1);
+
+            if active_particles > 0 {
+                rpass.set_pipeline(&self.particle_render_pipeline);
+                rpass.set_bind_group(0, &self.particle_render_bg, &[]);
+                rpass.draw(0..6, 0..active_particles);
+            }
         }
 
-        // Pass 2: AgX Tone Mapping + 胶片噪点 -> 窗口交换链
+        // Pass 3 (Slot 3): 半分辨率 HDR Bloom（L2/L3 开启）
+        if params.tier.bloom_enabled() && palette.surface == SurfaceMode::Dark {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr-bloom-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.bloom_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.bloom_pipeline);
+            rpass.set_bind_group(0, &self.bloom_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
+        // Pass 4 (Slot 4a Compute): GPU 零 CPU Readback 闪烁限制器规约
+        {
+            let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("gpu-flicker-limiter"),
+                timestamp_writes: None,
+            });
+            cpass.set_pipeline(&self.flicker_compute_pipeline);
+            cpass.set_bind_group(0, &self.flicker_bg, &[]);
+            cpass.dispatch_workgroups(1, 1, 1);
+        }
+
+        // Pass 5 (Slot 4b + Slot 5): AgX Tone Mapping + 胶片噪点 + 原生分辨率 UI/歌词叠加
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("agx-present-pass"),
@@ -410,8 +1047,14 @@ impl GfxStage {
         Ok(())
     }
 
-    pub fn reconfigure(&mut self) {
+    pub fn reconfigure(&mut self, tier: QualityTier) {
         let size = self.size;
-        self.resize(size);
+        self.resize(size, tier);
+    }
+
+    /// 退出前等待所有在途 GPU 指令完成，避免 DXGI SwapChain 晚于 HWND 释放触发 0xC0000005。
+    pub fn wait_idle_and_drop(self) {
+        self.device.poll(wgpu::Maintain::Wait);
+        drop(self);
     }
 }

@@ -143,8 +143,8 @@ try {
         $BuildCmd = "echo '==> 源码已同步至 $RemoteDir'"
         Write-Host "==> [2/3] 仅同步源码到 ${RemoteHost}:$RemoteDir ..." -ForegroundColor Cyan
     } elseif ($Test) {
-        $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo test -p luma-core -j $Jobs $CargoArgs"
-        Write-Host "==> [2/3] 远程运行原生 Linux 纯核心单元测试 (cargo test -p luma-core -j $Jobs)..." -ForegroundColor Cyan
+        $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo test -p luma-core -p luma-llm -j $Jobs $CargoArgs"
+        Write-Host "==> [2/3] 远程运行原生 Linux 纯核心单元测试 (cargo test -p luma-core -p luma-llm -j $Jobs)..." -ForegroundColor Cyan
     } elseif ($Check) {
         $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo xwin clippy --target $Target -j $Jobs $CargoArgs"
         Write-Host "==> [2/3] 远程运行 Windows 目标检查 (cargo xwin clippy)..." -ForegroundColor Cyan

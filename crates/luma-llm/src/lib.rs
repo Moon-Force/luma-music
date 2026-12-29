@@ -1,0 +1,568 @@
+//! 云端流式 NDJSON 导演（`ureq` + `rustls`，零 tokio 异步运行时）+ 修复重试 + 专辑主题生成
+//! + 本地 `llama-server.exe` 用时拉起、用完即焚边车（GBNF `json_schema` 约束解码 + SceneScript-Lite）
+//! + 手动检查更新。
+
+use luma_core::{
+    AlbumTheme, SceneScript, SceneScriptLite, StageLayout, SurfaceMode, TrackAnalysis,
+    STATIC_SYSTEM_PROMPT,
+};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct CloudDirectorConfig {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub disable_thinking: bool,
+    pub timeout_secs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct StreamUsage {
+    pub prompt_tokens: u64,
+    pub cached_tokens: u64,
+    pub completion_tokens: u64,
+    pub ttfb_ms: u64,
+    pub total_ms: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamResult {
+    pub usage: StreamUsage,
+    pub raw_lines: Vec<String>,
+}
+
+fn build_agent(timeout_secs: u64) -> ureq::Agent {
+    let builder = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(timeout_secs.max(5))))
+        .http_status_as_error(false);
+    #[cfg(windows)]
+    let builder = builder.tls_config(
+        ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::NativeTls)
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+            .build(),
+    );
+    ureq::Agent::new_with_config(builder.build())
+}
+
+/// 流式调用 OpenAI 兼容接口（如 DeepSeek `deepseek-flash`），按 NDJSON 行实时回调 `on_line`，
+/// 实现 <1s 首包视觉生效；内置 429 `Retry-After` 退避。
+pub fn stream_ndjson_direct<F>(
+    cfg: &CloudDirectorConfig,
+    user_prompt: &str,
+    mut on_line: F,
+) -> Result<StreamResult, String>
+where
+    F: FnMut(&str),
+{
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置云端 API Key".to_string());
+    }
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+        "temperature": 0.65,
+        "max_tokens": 1100,
+        "messages": [
+            { "role": "system", "content": STATIC_SYSTEM_PROMPT },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+    if cfg.disable_thinking {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("thinking".into(), serde_json::json!({ "type": "disabled" }));
+        }
+    }
+
+    let agent = build_agent(cfg.timeout_secs);
+    let t_start = Instant::now();
+
+    // 支持 HTTP 429 Retry-After 退避（最多重试 1 次，单次退避上限 4s）
+    let mut response = None;
+    for attempt in 0..2 {
+        let resp = agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
+            .header("Content-Type", "application/json")
+            .header("Accept", "text/event-stream")
+            .send_json(&body)
+            .map_err(|e| format!("网络请求失败: {e}"))?;
+
+        let status = resp.status().as_u16();
+        if status == 429 && attempt == 0 {
+            let wait_s = resp
+                .headers()
+                .get("retry-after")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok())
+                .unwrap_or(2)
+                .clamp(1, 4);
+            std::thread::sleep(Duration::from_secs(wait_s));
+            continue;
+        }
+        if !(200..300).contains(&status) {
+            let err_txt = resp
+                .into_body()
+                .read_to_string()
+                .unwrap_or_default()
+                .chars()
+                .take(240)
+                .collect::<String>();
+            return Err(format!("API 返回 HTTP {status}: {err_txt}"));
+        }
+        response = Some(resp);
+        break;
+    }
+
+    let resp = response.ok_or_else(|| "API 限流重试后仍失败".to_string())?;
+    let mut reader = BufReader::new(resp.into_body().into_reader());
+    let mut sse_line = String::new();
+    let mut ndjson_buf = String::new();
+    let mut raw_lines = Vec::new();
+    let mut usage = StreamUsage::default();
+    let mut saw_ttfb = false;
+
+    loop {
+        sse_line.clear();
+        let n = reader
+            .read_line(&mut sse_line)
+            .map_err(|e| format!("读取 SSE 流失败: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = sse_line.trim();
+        let Some(data) = trimmed.strip_prefix("data:") else {
+            continue;
+        };
+        let payload = data.trim();
+        if payload == "[DONE]" {
+            break;
+        }
+        let Ok(chunk) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+
+        if let Some(u) = chunk.get("usage").and_then(|v| v.as_object()) {
+            if let Some(pt) = u.get("prompt_tokens").and_then(|v| v.as_u64()) {
+                usage.prompt_tokens = pt;
+            }
+            if let Some(ct) = u.get("completion_tokens").and_then(|v| v.as_u64()) {
+                usage.completion_tokens = ct;
+            }
+            let cached = u
+                .get("prompt_cache_hit_tokens")
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    u.get("prompt_tokens_details")
+                        .and_then(|d| d.get("cached_tokens"))
+                        .and_then(|v| v.as_u64())
+                })
+                .unwrap_or(0);
+            if cached > 0 {
+                usage.cached_tokens = cached;
+            }
+        }
+
+        if let Some(delta) = chunk
+            .get("choices")
+            .and_then(|c| c.get(0))
+            .and_then(|c| c.get("delta"))
+            .and_then(|d| d.get("content"))
+            .and_then(|s| s.as_str())
+        {
+            if !delta.is_empty() {
+                if !saw_ttfb {
+                    saw_ttfb = true;
+                    usage.ttfb_ms = t_start.elapsed().as_millis() as u64;
+                }
+                ndjson_buf.push_str(delta);
+                while let Some(pos) = ndjson_buf.find('\n') {
+                    let one = ndjson_buf[..pos].trim().to_string();
+                    ndjson_buf.drain(..=pos);
+                    if !one.is_empty() && !one.starts_with("```") {
+                        on_line(&one);
+                        raw_lines.push(one);
+                    }
+                }
+            }
+        }
+    }
+
+    let tail = ndjson_buf.trim().to_string();
+    if !tail.is_empty() && !tail.starts_with("```") {
+        on_line(&tail);
+        raw_lines.push(tail);
+    }
+
+    usage.total_ms = t_start.elapsed().as_millis() as u64;
+    Ok(StreamResult { usage, raw_lines })
+}
+
+/// 校验失败时的低温（0.1）修复重试：把 Sanitizer 报错回传让模型仅修正错误行。
+pub fn repair_ndjson_retry<F>(
+    cfg: &CloudDirectorConfig,
+    user_prompt: &str,
+    bad_output: &[String],
+    error_notes: &[String],
+    mut on_line: F,
+) -> Result<StreamResult, String>
+where
+    F: FnMut(&str),
+{
+    let repair_prompt = format!(
+        "{user_prompt}\n\nYour previous NDJSON had validation errors:\n{}\nPrevious lines:\n{}\nFix ONLY the errors and output clean valid NDJSON lines now.",
+        error_notes.join("\n"),
+        bad_output.join("\n")
+    );
+    let mut low_temp = cfg.clone();
+    low_temp.timeout_secs = cfg.timeout_secs.min(12);
+    stream_ndjson_direct(&low_temp, &repair_prompt, |line| on_line(line))
+}
+
+/// 为整张专辑生成统一的 `AlbumTheme`（单次小请求约 200-300 token）。
+pub fn generate_album_theme(
+    cfg: &CloudDirectorConfig,
+    album_key: &str,
+    album: &str,
+    artist: &str,
+    genre: &str,
+) -> Result<AlbumTheme, String> {
+    if cfg.api_key.trim().is_empty() {
+        return Err("未配置 API Key".into());
+    }
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let mut body = serde_json::json!({
+        "model": cfg.model,
+        "temperature": 0.4,
+        "max_tokens": 220,
+        "response_format": { "type": "json_object" },
+        "messages": [
+            {
+                "role": "system",
+                "content": "Return ONLY a JSON object with keys: surface_mode (dark|light), palette_id (from Luma 24 curated palettes e.g. film_teal_amber, ink_pine_mist, crimson_ember, paper_sumi_light), stage_layout (gallery_center|editorial_left|minimal_bottom|poetic_vertical), preferred_bg (aurora_field|ink_bleed|prism_gradient), preferred_fg (halo_ring|orbital_lines|particle_drift|starfield_depth|silk_ribbon), mood (array of 2-3 strings)."
+            },
+            {
+                "role": "user",
+                "content": format!("Album: {album} | Artist: {artist} | Genre: {genre}")
+            }
+        ]
+    });
+    if cfg.disable_thinking {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("thinking".into(), serde_json::json!({ "type": "disabled" }));
+        }
+    }
+
+    let agent = build_agent(cfg.timeout_secs.min(10));
+    let resp = agent
+        .post(&url)
+        .header("Authorization", &format!("Bearer {}", cfg.api_key.trim()))
+        .header("Content-Type", "application/json")
+        .send_json(&body)
+        .map_err(|e| format!("专辑主题请求失败: {e}"))?;
+
+    let val: serde_json::Value = resp
+        .into_body()
+        .read_json()
+        .map_err(|e| format!("解析专辑主题响应失败: {e}"))?;
+    let content = val
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "专辑主题响应缺少 content".to_string())?;
+
+    let parsed: serde_json::Value =
+        serde_json::from_str(content.trim()).map_err(|e| format!("专辑主题 JSON 畸形: {e}"))?;
+    let pid = parsed
+        .get("palette_id")
+        .and_then(|v| v.as_str())
+        .filter(|id| luma_core::find_palette(id).is_some())
+        .unwrap_or("film_teal_amber")
+        .to_string();
+    let surface = luma_core::find_palette(&pid)
+        .map(|p| p.surface)
+        .unwrap_or(SurfaceMode::Dark);
+    let layout = parsed
+        .get("stage_layout")
+        .and_then(|v| serde_json::from_value::<StageLayout>(v.clone()).ok())
+        .unwrap_or(StageLayout::GalleryCenter);
+
+    Ok(AlbumTheme {
+        album_key: album_key.to_string(),
+        surface_mode: surface,
+        palette_id: pid,
+        stage_layout: layout,
+        preferred_bg: parsed
+            .get("preferred_bg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("aurora_field")
+            .to_string(),
+        preferred_fg: parsed
+            .get("preferred_fg")
+            .and_then(|v| v.as_str())
+            .unwrap_or("halo_ring")
+            .to_string(),
+        mood: parsed
+            .get("mood")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(String::from))
+                    .take(3)
+                    .collect()
+            })
+            .unwrap_or_default(),
+    })
+}
+
+/// 守卫对象：确保 `llama-server.exe` 子进程用完即焚，绝不常驻吃内存。
+struct ChildKillGuard(Child);
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// 本地 `llama.cpp` 边车导演：按需拉起 `llama-server.exe` -> GBNF `json_schema` 约束解码生成
+/// `SceneScript-Lite` -> 立即销毁子进程归还内存。
+pub fn run_local_llama_sidecar(
+    llama_server_bin: &Path,
+    gguf_model: &Path,
+    user_prompt: &str,
+    analysis: &TrackAnalysis,
+) -> Result<SceneScript, String> {
+    if !llama_server_bin.exists() {
+        return Err(format!("未找到 llama-server: {}", llama_server_bin.display()));
+    }
+    if !gguf_model.exists() {
+        return Err(format!("未找到 GGUF 模型文件: {}", gguf_model.display()));
+    }
+
+    let port = 18769u16;
+    let mut cmd = Command::new(llama_server_bin);
+    cmd.args([
+        "--model",
+        &gguf_model.to_string_lossy(),
+        "--host",
+        "127.0.0.1",
+        "--port",
+        &port.to_string(),
+        "--threads",
+        "3",
+        "--ctx-size",
+        "2048",
+    ])
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let child = cmd.spawn().map_err(|e| format!("拉起 llama-server 失败: {e}"))?;
+    let _guard = ChildKillGuard(child);
+
+    let agent = build_agent(15);
+    let health_url = format!("http://127.0.0.1:{port}/health");
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut ready = false;
+    while Instant::now() < deadline {
+        if let Ok(r) = agent.get(&health_url).call() {
+            if r.status().as_u16() == 200 {
+                ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    if !ready {
+        return Err("llama-server 启动超时（12s）".to_string());
+    }
+
+    let chat_url = format!("http://127.0.0.1:{port}/v1/chat/completions");
+    let body = serde_json::json!({
+        "model": "local",
+        "temperature": 0.4,
+        "max_tokens": 256,
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "SceneScriptLite",
+                "strict": true,
+                "schema": SceneScriptLite::json_schema()
+            }
+        },
+        "messages": [
+            {
+                "role": "system",
+                "content": "Choose gallery visual style for this song using ONLY the provided JSON schema."
+            },
+            { "role": "user", "content": user_prompt }
+        ]
+    });
+
+    let resp = agent
+        .post(&chat_url)
+        .header("Content-Type", "application/json")
+        .send_json(&body)
+        .map_err(|e| format!("本地模型推理请求失败: {e}"))?;
+
+    let val: serde_json::Value = resp
+        .into_body()
+        .read_json()
+        .map_err(|e| format!("解析本地模型响应失败: {e}"))?;
+    let content = val
+        .get("choices")
+        .and_then(|c| c.get(0))
+        .and_then(|c| c.get("message"))
+        .and_then(|m| m.get("content"))
+        .and_then(|s| s.as_str())
+        .ok_or_else(|| "本地模型未返回内容".to_string())?;
+
+    let lite: SceneScriptLite =
+        serde_json::from_str(content.trim()).map_err(|e| format!("SceneScript-Lite 校验失败: {e}"))?;
+    Ok(lite.into_scene_script(analysis))
+}
+
+#[derive(Debug, Clone)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    pub html_url: String,
+}
+
+/// 手动触发检查更新（绝不后台静默驻留请求）。
+pub fn check_github_latest_release(current_version: &str) -> Result<Option<ReleaseInfo>, String> {
+    let agent = build_agent(8);
+    let resp = agent
+        .get("https://api.github.com/repos/Moon-Force/luma-music/releases/latest")
+        .header("User-Agent", "LumaMusic-Updater")
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("检查更新失败: {e}"))?;
+
+    let status = resp.status().as_u16();
+    if status == 404 {
+        return Ok(None); // 尚无 Release
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub API HTTP {status}"));
+    }
+    let val: serde_json::Value = resp
+        .into_body()
+        .read_json()
+        .map_err(|e| format!("解析更新清单失败: {e}"))?;
+    let tag = val
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let url = val
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .unwrap_or("https://github.com/Moon-Force/luma-music/releases")
+        .to_string();
+    if tag.is_empty() || tag.trim_start_matches('v') == current_version.trim_start_matches('v') {
+        Ok(None)
+    } else {
+        Ok(Some(ReleaseInfo {
+            tag_name: tag,
+            html_url: url,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use luma_core::{analyze_mono_pcm, parse_lrc, PrivacyMode, SanitizeContext, SceneReconciler, TrackEntry};
+    use std::path::PathBuf;
+
+    #[test]
+    fn scene_script_lite_schema_is_valid_json() {
+        let schema = SceneScriptLite::json_schema();
+        assert_eq!(schema.get("type").and_then(|v| v.as_str()), Some("object"));
+        let lite = SceneScriptLite {
+            palette_id: "paper_sumi_light".into(),
+            stage_layout: StageLayout::PoeticVertical,
+            bg_type: "aurora_field".into(), // 应自动转为浅色兼容 ink_bleed
+            fg_type: "starfield_depth".into(), // 应自动转为浅色兼容 silk_ribbon
+            force_mode: None,
+            speed: 0.25,
+            brightness: 0.6,
+            rationale: "浅宣纸水墨".into(),
+        };
+        let ana = analyze_mono_pcm("t".into(), &vec![0.0; 2048], 11025, &[]);
+        let script = lite.into_scene_script(&ana);
+        assert_eq!(script.base_layers[0].layer_type, "ink_bleed");
+        assert_eq!(script.base_layers[1].layer_type, "silk_ribbon");
+    }
+
+    #[test]
+    #[ignore = "requires DEEPSEEK_API_KEY env var"]
+    fn live_deepseek_flash_ndjson_stream() {
+        let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        let cfg = CloudDirectorConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: key,
+            model: "deepseek-flash".into(),
+            disable_thinking: true,
+            timeout_secs: 20,
+        };
+        let lyrics = parse_lrc("[00:05.00]窗外的雨停在第三条街\n[00:15.00]霓虹倒映沉默黑夜\n", 40_000, &[]);
+        let ana = analyze_mono_pcm("live-test".into(), &vec![0.05; 11025 * 20], 11025, &[]);
+        let track = TrackEntry {
+            track_id: "live-test".into(),
+            path: PathBuf::from("rain.flac"),
+            title: "第三条街的雨".into(),
+            artist: "林序".into(),
+            album: "夜雨集".into(),
+            album_artist: None,
+            year: Some(2026),
+            genre: Some("Urban R&B".into()),
+            duration_ms: 40_000,
+            sample_rate: 44100,
+            channels: 2,
+            format_label: "FLAC".into(),
+            cue_start_ms: None,
+            cue_end_ms: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+        };
+        let prompt = luma_core::build_dynamic_user_prompt(
+            &track,
+            &ana,
+            &lyrics,
+            PrivacyMode::Full,
+            None,
+            None,
+            None,
+        );
+        let baseline = luma_core::generate_local_rule_scene(&track, &ana, &lyrics, None, false);
+        let ctx = SanitizeContext::from_track(&ana, &lyrics, 4000);
+        let mut rec = SceneReconciler::new(baseline);
+        let res = stream_ndjson_direct(&cfg, &prompt, |line| {
+            rec.apply_ndjson_line(line, &ctx);
+        });
+        assert!(res.is_ok(), "stream failed: {res:?}");
+        assert!(rec.report.accepted_ops >= 3, "too few ops: {:?}", rec.report);
+    }
+}

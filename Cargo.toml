@@ -1,12 +1,12 @@
 [workspace]
-members = [".", "crates/luma-core"]
+members = [".", "crates/luma-core", "crates/luma-llm"]
 resolver = "2"
 
 [package]
 name = "luma"
-version = "0.1.0-m0"
+version = "1.0.0-rc1"
 edition = "2021"
-description = "Luma Music — Lightweight Rust + wgpu local music player with LLM-directed elastic visual effects"
+description = "Luma Music — Lightweight Rust + wgpu local music player with LLM-directed elastic visual effects (EFX)"
 license-file = "LICENSE"
 repository = "https://github.com/Moon-Force/luma-music"
 
@@ -16,6 +16,7 @@ path = "src/main.rs"
 
 [dependencies]
 luma-core = { path = "crates/luma-core" }
+luma-llm = { path = "crates/luma-llm" }
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 wgpu = { version = "24.0", default-features = false, features = ["dx12", "wgsl"] }
 pollster = "0.4"
@@ -24,13 +25,31 @@ symphonia = { version = "0.5", default-features = false, features = ["mp3", "fla
 cpal = "0.15"
 rubato = "0.16"
 rtrb = "0.3"
+lofty = "0.22"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+cosmic-text = "0.12"
+rfd = { version = "0.15", default-features = false }
+notify = { version = "7", default-features = false }
+crossbeam-channel = "0.5"
+serde_json = "1.0"
 
 [target.'cfg(windows)'.dependencies]
+wasapi = "0.16"
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Kernel",
+    "Win32_System_Memory",
+    "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [profile.release]

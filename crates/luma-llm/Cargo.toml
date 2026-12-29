@@ -1,0 +1,22 @@
+[package]
+name = "luma-llm"
+version = "0.2.0"
+edition = "2021"
+description = "Cloud streaming NDJSON director (ureq + rustls), repair retry, album theme, and on-demand llama.cpp sidecar for Luma Music"
+license-file = "../../LICENSE"
+
+[dependencies]
+luma-core = { path = "../luma-core" }
+ureq = { version = "3", default-features = false, features = ["json"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+ureq = { version = "3", default-features = false, features = ["native-tls", "json"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
