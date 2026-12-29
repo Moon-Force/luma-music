@@ -26,6 +26,9 @@ struct StageUniforms {
     fg_flags: [f32; 4],        // halo, orbital, silk_ribbon, starfield
     fx_params: [f32; 4],       // speed, turbulence, brightness, cue_pulse
     particle_params: [f32; 4], // active_ratio, size, swirl, burst_impulse
+    glass_rect0: [f32; 4],
+    glass_rect1: [f32; 4],
+    glass_meta: [f32; 4],
 }
 
 #[repr(C)]
@@ -63,6 +66,12 @@ pub struct StageRenderParams {
     pub swirl: f32,
     pub burst_impulse: f32,
     pub tier: QualityTier,
+    pub glass_rect0: [f32; 4],
+    pub glass_rect1: [f32; 4],
+    pub glass_radius0: f32,
+    pub glass_radius1: f32,
+    pub split_scrim: f32,
+    pub lyrics_on_right: bool,
 }
 
 pub struct GfxStage {
@@ -81,6 +90,7 @@ pub struct GfxStage {
     particle_compute_pipeline: wgpu::ComputePipeline,
     particle_render_pipeline: wgpu::RenderPipeline,
     bloom_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
     flicker_compute_pipeline: wgpu::ComputePipeline,
     present_pipeline: wgpu::RenderPipeline,
 
@@ -97,6 +107,7 @@ pub struct GfxStage {
 
     hdr_view: wgpu::TextureView,
     bloom_view: wgpu::TextureView,
+    glass_view: wgpu::TextureView,
     ui_tex: wgpu::Texture,
     ui_view: wgpu::TextureView,
 }
@@ -432,6 +443,16 @@ impl GfxStage {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 9,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
 
@@ -544,6 +565,32 @@ impl GfxStage {
             cache: None,
         });
 
+        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("glass-blur-rp"),
+            layout: Some(&bloom_pl),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("fullscreen_vs"),
+                buffers: &[],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("glass_fs"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: wgpu::TextureFormat::Rgba16Float,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let flicker_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("flicker-pl"),
             bind_group_layouts: &[&flicker_bgl],
@@ -628,7 +675,7 @@ impl GfxStage {
         });
 
         let bg_scale = tier.bg_scale();
-        let (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
+        let (hdr_view, bloom_view, glass_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
             Self::create_size_targets(
                 &device,
                 &bloom_bgl,
@@ -657,6 +704,7 @@ impl GfxStage {
             particle_compute_pipeline,
             particle_render_pipeline,
             bloom_pipeline,
+            glass_pipeline,
             flicker_compute_pipeline,
             present_pipeline,
             bloom_bgl,
@@ -670,12 +718,14 @@ impl GfxStage {
             present_bg,
             hdr_view,
             bloom_view,
+            glass_view,
             ui_tex,
             ui_view,
         })
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::type_complexity)]
     fn create_size_targets(
         device: &wgpu::Device,
         bloom_bgl: &wgpu::BindGroupLayout,
@@ -688,6 +738,7 @@ impl GfxStage {
         height: u32,
         bg_scale: f32,
     ) -> (
+        wgpu::TextureView,
         wgpu::TextureView,
         wgpu::TextureView,
         wgpu::Texture,
@@ -729,6 +780,23 @@ impl GfxStage {
             view_formats: &[],
         });
         let bloom_view = bloom_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // Slot 3b: 1/4 分辨率 Liquid Glass 毛玻璃模糊缓冲（约 0.4MB 显存）
+        let glass_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("hdr-glass-quarter"),
+            size: wgpu::Extent3d {
+                width: (hdr_w / 4).max(8),
+                height: (hdr_h / 4).max(8),
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let glass_view = glass_tex.create_view(&wgpu::TextureViewDescriptor::default());
 
         // Slot 5: 1.0 原生分辨率 DisplayList UI & 歌词直通纹理
         let ui_tex = device.create_texture(&wgpu::TextureDescriptor {
@@ -813,10 +881,14 @@ impl GfxStage {
                     binding: 8,
                     resource: flicker_buf.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(&glass_view),
+                },
             ],
         });
 
-        (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg)
+        (hdr_view, bloom_view, glass_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg)
     }
 
     pub fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>, tier: QualityTier) {
@@ -828,7 +900,7 @@ impl GfxStage {
         self.config.width = new_size.width;
         self.config.height = new_size.height;
         self.surface.configure(&self.device, &self.config);
-        let (hdr_view, bloom_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
+        let (hdr_view, bloom_view, glass_view, ui_tex, ui_view, bloom_bg, flicker_bg, present_bg) =
             Self::create_size_targets(
                 &self.device,
                 &self.bloom_bgl,
@@ -843,6 +915,7 @@ impl GfxStage {
             );
         self.hdr_view = hdr_view;
         self.bloom_view = bloom_view;
+        self.glass_view = glass_view;
         self.ui_tex = ui_tex;
         self.ui_view = ui_view;
         self.bloom_bg = bloom_bg;
@@ -929,6 +1002,14 @@ impl GfxStage {
                 params.swirl,
                 params.burst_impulse,
             ],
+            glass_rect0: params.glass_rect0,
+            glass_rect1: params.glass_rect1,
+            glass_meta: [
+                params.glass_radius0,
+                params.glass_radius1,
+                params.split_scrim,
+                if params.lyrics_on_right { 1.0 } else { 0.0 },
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1010,6 +1091,27 @@ impl GfxStage {
             rpass.draw(0..3, 0..1);
         }
 
+        // Pass 3b (Slot 3b): 仅当有毛玻璃抽屉/浮层打开时更新 1/4 分辨率模糊纹理
+        if params.glass_rect0[2] > 1.0 || params.glass_rect1[2] > 1.0 {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("hdr-glass-blur-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &self.glass_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.glass_pipeline);
+            rpass.set_bind_group(0, &self.bloom_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+
         // Pass 4 (Slot 4a Compute): GPU 零 CPU Readback 闪烁限制器规约
         {
             let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -1056,5 +1158,121 @@ impl GfxStage {
     pub fn wait_idle_and_drop(self) {
         self.device.poll(wgpu::Maintain::Wait);
         drop(self);
+    }
+
+    /// 诊断/视觉自检截图：将当前已合成的完整 HDR + Liquid Glass + DisplayList 舞台导出为 PNG（绝不在常规帧调用）。
+    pub fn capture_png(&self, path: &Path) -> Result<(), String> {
+        let w = self.config.width.max(1);
+        let h = self.config.height.max(1);
+        let cap_tex = self.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("luma-screenshot-tex"),
+            size: wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: self.config.format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let cap_view = cap_tex.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let unpadded_bpr = w * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+        let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("luma-screenshot-readback"),
+            size: (padded_bpr as u64) * (h as u64),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("luma-screenshot-enc"),
+            });
+        {
+            let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("luma-screenshot-present"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &cap_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            rpass.set_pipeline(&self.present_pipeline);
+            rpass.set_bind_group(0, &self.present_bg, &[]);
+            rpass.draw(0..3, 0..1);
+        }
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &cap_tex,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bpr),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        self.device.poll(wgpu::Maintain::Wait);
+        rx.recv()
+            .map_err(|e| format!("{e}"))?
+            .map_err(|e| format!("{e:?}"))?;
+
+        let mapped = slice.get_mapped_range();
+        let is_bgra = matches!(
+            self.config.format,
+            wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let mut rgba = vec![0u8; (w as usize) * (h as usize) * 4];
+        for row in 0..(h as usize) {
+            let src = &mapped[(row * padded_bpr as usize)..(row * padded_bpr as usize + unpadded_bpr as usize)];
+            let dst = &mut rgba[(row * w as usize * 4)..((row + 1) * w as usize * 4)];
+            if is_bgra {
+                for (s, d) in src.as_chunks::<4>().0.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+            } else {
+                dst.copy_from_slice(src);
+            }
+        }
+        drop(mapped);
+        readback.unmap();
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        image::save_buffer(path, &rgba, w, h, image::ColorType::Rgba8)
+            .map_err(|e| format!("保存截图失败: {e}"))
     }
 }

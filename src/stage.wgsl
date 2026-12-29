@@ -26,6 +26,11 @@ struct StageUniforms {
     fx_params: vec4<f32>,
     // particle_params: active_ratio, size, swirl, burst_impulse
     particle_params: vec4<f32>,
+    // Liquid Glass 真实毛玻璃面板区域（像素坐标 x, y, w, h；w<=0 表示关闭）
+    glass_rect0: vec4<f32>,
+    glass_rect1: vec4<f32>,
+    // glass_meta: radius0_px, radius1_px, split_scrim_strength (0..1), lyrics_on_right (0/1)
+    glass_meta: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -104,34 +109,43 @@ fn scene_fs(in: VsOut) -> @location(0) vec4<f32> {
     let t = u.time * (0.10 + speed * 0.24 + energy * 0.08);
     var hdr = u.col_bg.rgb;
 
-    // Slot 0: 背景底色（互斥 1 个）
+    // Slot 0: 背景底色（互斥 1 个）— Apple Music / 椒盐深邃丝绒流光（保留暗角留白与明暗层次）
     if (bg_mode < 0.5) {
-        // aurora_field
+        // aurora_field: 雕塑感深海丝绸流光球，四周深邃沉静，核心饱满通透
+        let c1 = vec2<f32>(-0.42 + 0.14 * sin(t * 0.52), -0.18 + 0.12 * cos(t * 0.40));
+        let c2 = vec2<f32>( 0.38 + 0.15 * cos(t * 0.36),  0.14 + 0.13 * sin(t * 0.48));
+        let c3 = vec2<f32>( 0.02 + 0.18 * sin(t * 0.28 + 1.8), -0.32 + 0.14 * cos(t * 0.32));
+        let orb1 = exp(-dot(p - c1, p - c1) * (3.2 - 0.45 * bass));
+        let orb2 = exp(-dot(p - c2, p - c2) * (2.8 - 0.35 * mid));
+        let orb3 = exp(-dot(p - c3, p - c3) * (4.2 - 0.50 * energy));
+
         let q = vec2<f32>(
-            fbm(p * 1.55 + vec2<f32>(t * 0.6, -t * 0.35)),
-            fbm(p * 1.55 + vec2<f32>(-t * 0.4, t * 0.55) + vec2<f32>(4.2, 1.9)),
+            fbm(p * 1.15 + vec2<f32>(t * 0.35, -t * 0.22)),
+            fbm(p * 1.15 + vec2<f32>(-t * 0.25, t * 0.32) + vec2<f32>(4.2, 1.9)),
         );
-        let f = fbm(p * 2.0 + q * (1.1 + turb * 0.8 + mid * 0.6) + vec2<f32>(0.0, t * 0.25));
-        let rib = smoothstep(0.26, 0.85, f);
-        let acol = mix(u.col_primary.rgb, u.col_secondary.rgb, clamp(q.x * 1.15, 0.0, 1.0));
-        hdr += acol * rib * (0.55 + bright * 0.55 + bass * 0.45);
-        hdr += u.col_accent.rgb * pow(clamp(f, 0.0, 1.0), 3.0) * (0.20 + beat * 0.45 + cue * 0.35);
+        let silk = fbm(p * 1.45 + q * (0.85 + turb * 0.55 + mid * 0.4) + vec2<f32>(0.0, t * 0.16));
+        let rib = smoothstep(0.32, 0.88, silk);
+
+        hdr += u.col_primary.rgb * (orb1 * 0.46 + rib * orb1 * 0.28) * (0.55 + bright * 0.38 + bass * 0.28);
+        hdr += u.col_secondary.rgb * (orb2 * 0.40 + rib * orb2 * 0.22) * (0.50 + bright * 0.35 + mid * 0.24);
+        hdr += u.col_accent.rgb * (orb3 * 0.24 + pow(clamp(silk, 0.0, 1.0), 3.6) * orb1 * 0.24) * (0.28 + beat * 0.45 + cue * 0.40);
     } else if (bg_mode < 1.5) {
         // ink_bleed (dark & light paper compatible)
         let q = vec2<f32>(
-            fbm(p * 1.7 + vec2<f32>(t * 0.25, t * 0.14)),
-            fbm(p * 2.1 - vec2<f32>(t * 0.18, 0.0) + vec2<f32>(2.7, 5.1)),
+            fbm(p * 1.55 + vec2<f32>(t * 0.22, t * 0.12)),
+            fbm(p * 1.95 - vec2<f32>(t * 0.16, 0.0) + vec2<f32>(2.7, 5.1)),
         );
-        let cloud = fbm(p * 1.35 + q * (1.4 + turb * 0.8));
-        let wash = smoothstep(0.34, 0.80, cloud) * (0.68 + 0.32 * sin(cloud * 7.0 - t));
-        let paper = (value_noise(in.pos.xy * 0.35) - 0.5) * 0.032;
+        let cloud = fbm(p * 1.25 + q * (1.2 + turb * 0.7));
+        let wash = smoothstep(0.38, 0.84, cloud) * (0.68 + 0.32 * sin(cloud * 6.0 - t));
+        let paper = (value_noise(in.pos.xy * 0.35) - 0.5) * 0.028;
         if (is_light > 0.5) {
             let ink = mix(u.col_primary.rgb, u.col_secondary.rgb, q.y);
-            hdr = mix(u.col_bg.rgb + vec3<f32>(paper), ink, wash * (0.36 + energy * 0.22));
-            hdr = mix(hdr, u.col_accent.rgb, smoothstep(0.72, 0.94, cloud) * (0.22 + cue * 0.30));
+            hdr = mix(u.col_bg.rgb + vec3<f32>(paper), ink, wash * (0.34 + energy * 0.20));
+            hdr = mix(hdr, u.col_accent.rgb, smoothstep(0.72, 0.94, cloud) * (0.20 + cue * 0.28));
         } else {
-            hdr += mix(u.col_primary.rgb, u.col_secondary.rgb, q.y) * wash * (0.65 + bright * 0.45);
-            hdr += u.col_accent.rgb * smoothstep(0.70, 0.92, cloud) * (0.22 + beat * 0.32 + cue * 0.30);
+            let radial = exp(-dot(p, p) * 1.65);
+            hdr += mix(u.col_primary.rgb, u.col_secondary.rgb, q.y) * wash * radial * (0.36 + bright * 0.30);
+            hdr += u.col_accent.rgb * smoothstep(0.72, 0.94, cloud) * radial * (0.18 + beat * 0.28 + cue * 0.28);
         }
     } else {
         // prism_gradient (Bauhaus oblique architectural bands)
@@ -310,10 +324,12 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
 @fragment
 fn particle_fs(in: ParticleVsOut) -> @location(0) vec4<f32> {
     let d = length(in.local);
-    let mask = smoothstep(1.0, 0.0, d);
+    let mask = pow(smoothstep(1.0, 0.0, d), 1.8);
     let is_light = u.mode_flags.y > 0.5;
-    let col = select(mix(u.col_secondary.rgb, u.col_accent.rgb, 0.7), u.col_primary.rgb * 0.45, is_light);
-    return vec4<f32>(col * mask * in.alpha * 1.15, mask * in.alpha);
+    let dark_col = mix(u.col_accent.rgb, vec3<f32>(1.0, 0.96, 0.88), 0.35) * 1.9;
+    let light_col = u.col_primary.rgb * 0.55;
+    let col = select(dark_col, light_col, is_light);
+    return vec4<f32>(col * mask * in.alpha, mask * in.alpha * select(0.85, 0.55, is_light));
 }
 
 // --- Slot 3: 半分辨率 HDR Bloom（仅抽取亮度 > 1.0 高亮区做 9-tap 柔和扩散） ---
@@ -337,6 +353,22 @@ fn bloom_fs(in: VsOut) -> @location(0) vec4<f32> {
         let luma = dot(s, vec3<f32>(0.2126, 0.7152, 0.0722));
         let excess = max(luma - 0.85, 0.0) / max(luma, 1e-4);
         sum += s * excess * weights[i];
+    }
+    return vec4<f32>(sum, 1.0);
+}
+
+// --- Slot 3b: 1/4 分辨率宽半径毛玻璃模糊（供 Liquid Glass 抽屉与浮层透出柔和流光） ---
+@fragment
+fn glass_fs(in: VsOut) -> @location(0) vec4<f32> {
+    let texel = 6.5 / max(u.resolution, vec2<f32>(1.0));
+    var sum = textureSample(hdr_tex, linear_sampler, in.uv).rgb * 0.16;
+    let ring1 = array<vec2<f32>, 8>(
+        vec2<f32>( 1.0,  0.0), vec2<f32>(-1.0,  0.0), vec2<f32>( 0.0,  1.0), vec2<f32>( 0.0, -1.0),
+        vec2<f32>( 0.7,  0.7), vec2<f32>(-0.7,  0.7), vec2<f32>( 0.7, -0.7), vec2<f32>(-0.7, -0.7),
+    );
+    for (var i = 0; i < 8; i = i + 1) {
+        sum += textureSample(hdr_tex, linear_sampler, clamp(in.uv + ring1[i] * texel * 1.4, vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.065;
+        sum += textureSample(hdr_tex, linear_sampler, clamp(in.uv + ring1[i] * texel * 3.1, vec2<f32>(0.0), vec2<f32>(1.0))).rgb * 0.040;
     }
     return vec4<f32>(sum, 1.0);
 }
@@ -385,13 +417,57 @@ fn flicker_cs() {
     flicker_state.prev_luma = avg_luma;
 }
 
-// --- Slot 4b + Slot 5: AgX Tone Mapping + 胶片噪点 + 原生分辨率 DisplayList UI 叠层 ---
+// --- Slot 4b + Slot 5: AgX Tone Mapping + Liquid Glass 毛玻璃 + 胶片噪点 + 原生分辨率 DisplayList UI 叠层 ---
 @group(0) @binding(6)
 var bloom_tex: texture_2d<f32>;
 @group(0) @binding(7)
 var ui_tex: texture_2d<f32>;
 @group(0) @binding(8)
 var<storage, read> flicker_read: FlickerState;
+@group(0) @binding(9)
+var glass_tex: texture_2d<f32>;
+
+fn sd_rounded_box(px: vec2<f32>, rect: vec4<f32>, r: f32) -> f32 {
+    let center = rect.xy + rect.zw * 0.5;
+    let half_sz = rect.zw * 0.5;
+    let q = abs(px - center) - (half_sz - vec2<f32>(r, r));
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - r;
+}
+
+fn apply_liquid_glass(
+    base_col: vec3<f32>,
+    glass_col: vec3<f32>,
+    px: vec2<f32>,
+    rect: vec4<f32>,
+    radius: f32,
+    is_light: bool,
+) -> vec3<f32> {
+    if (rect.z <= 1.0 || rect.w <= 1.0) {
+        return base_col;
+    }
+    let sd = sd_rounded_box(px, rect, radius);
+    var res = base_col;
+    // 面板外部柔和悬浮环境投影
+    if (sd > 0.0 && sd < 34.0) {
+        let shadow = exp(-sd * 0.11) * select(0.42, 0.14, is_light);
+        res *= (1.0 - shadow);
+    }
+    // 面板内部真毛玻璃折射 + 微提亮饱和 + 顶部 1px 玻璃高光折边
+    if (sd < 1.0) {
+        let mask = clamp(0.75 - sd, 0.0, 1.0);
+        let luma = dot(glass_col, vec3<f32>(0.2126, 0.7152, 0.0722));
+        let sat_glass = mix(vec3<f32>(luma), glass_col, 1.24);
+        let tint = select(vec3<f32>(0.075, 0.085, 0.115), vec3<f32>(0.97, 0.96, 0.94), is_light);
+        let frosted = mix(sat_glass * select(0.76, 0.94, is_light), tint, select(0.44, 0.58, is_light));
+        let rel_y = clamp((px.y - rect.y) / max(rect.w, 1.0), 0.0, 1.0);
+        let edge = smoothstep(-2.2, 0.0, sd) * (1.0 - smoothstep(0.0, 0.8, sd));
+        let rim_strength = mix(0.24, 0.07, rel_y) * select(1.0, 0.65, is_light);
+        let rim_col = select(vec3<f32>(1.0, 1.0, 1.0), vec3<f32>(0.15, 0.16, 0.20), is_light);
+        let panel_rgb = clamp(frosted + rim_col * edge * rim_strength, vec3<f32>(0.0), vec3<f32>(1.0));
+        res = mix(res, panel_rgb, mask);
+    }
+    return res;
+}
 
 fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
     let x2 = x * x;
@@ -406,23 +482,17 @@ fn agx_default_contrast_approx(x: vec3<f32>) -> vec3<f32> {
 }
 
 fn agx_tonemap(val: vec3<f32>) -> vec3<f32> {
-    let agx_mat = mat3x3<f32>(
-        vec3<f32>(0.84247906, 0.04232824, 0.04237565),
-        vec3<f32>(0.07843360, 0.87846864, 0.07843360),
-        vec3<f32>(0.07922375, 0.07916613, 0.87914297),
-    );
-    let agx_mat_inv = mat3x3<f32>(
-        vec3<f32>( 1.1968790, -0.05289685, -0.05297164),
-        vec3<f32>(-0.09802088, 1.15190313, -0.09804345),
-        vec3<f32>(-0.09902974, -0.09896118, 1.15107367),
-    );
-    var v = max(val, vec3<f32>(1e-6));
-    v = agx_mat * v;
-    v = clamp(log2(v), vec3<f32>(-12.47393), vec3<f32>(4.026069));
-    v = (v - (-12.47393)) / (4.026069 - (-12.47393));
-    v = agx_default_contrast_approx(v);
-    v = agx_mat_inv * v;
-    return clamp(v, vec3<f32>(0.0), vec3<f32>(1.0));
+    // 电影级 ACES Filmic + 宝石饱和度曲线（暗部保持丝绒深邃黑，绝不泛灰雾，高光丝滑柔滚）
+    let x = max(val, vec3<f32>(0.0));
+    let a = 2.51;
+    let b = 0.03;
+    let c = 2.43;
+    let d = 0.59;
+    let e = 0.14;
+    let mapped = clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(mapped, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let rich = clamp(mix(vec3<f32>(luma), mapped, 1.24), vec3<f32>(0.0), vec3<f32>(1.0));
+    return pow(rich, vec3<f32>(1.0 / 2.2));
 }
 
 @fragment
@@ -434,21 +504,44 @@ fn present_fs(in: VsOut) -> @location(0) vec4<f32> {
         hdr += bloom * 0.42;
     }
 
-    // 应用 GPU 端零回读闪烁限制器衰减增益
+    // 应用 GPU 端零回读闪烁限制器衰减增益 + 柔和自然渐晕（零硬边黑框）
     let slew = clamp(flicker_read.slew_gain, 0.5, 1.0);
     let d = length(in.uv - vec2<f32>(0.5));
-    let vig = smoothstep(0.94, 0.26, d);
+    let vig = smoothstep(1.02, 0.22, d);
+
+    // 歌词半侧极柔不可见可读性渐变（让裸浮白色大字始终 >= 7:1 对比度且毫无边框感）
+    let scrim_s = u.glass_meta.z;
+    let lyrics_right = u.glass_meta.w;
+    let side_grad = select(
+        smoothstep(0.68, 0.15, in.uv.x),
+        smoothstep(0.32, 0.85, in.uv.x),
+        lyrics_right > 0.5,
+    );
+    let soft_scrim = 1.0 - side_grad * scrim_s * select(0.24, 0.06, is_light);
 
     var col: vec3<f32>;
     if (is_light) {
-        col = clamp(hdr * mix(0.92, 1.0, vig), vec3<f32>(0.0), vec3<f32>(1.0));
+        col = clamp(hdr * mix(0.94, 1.0, vig), vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        hdr = hdr * mix(0.62, 1.0, vig) * slew;
-        col = agx_tonemap(hdr * 1.15);
+        // 电影暗角 + ACES Filmic：深邃午夜丝绒黑 + 饱满流光核心
+        hdr = hdr * mix(0.32, 0.96, vig) * slew * soft_scrim;
+        col = agx_tonemap(hdr * 0.95);
+    }
+
+    // 真实 GPU 毛玻璃层（仅当玻璃面板激活时采样 1/4 分辨率模糊背景）
+    if (u.glass_rect0.z > 1.0 || u.glass_rect1.z > 1.0) {
+        let g_hdr = textureSample(glass_tex, linear_sampler, in.uv).rgb;
+        let g_col = select(
+            agx_tonemap(g_hdr * 0.85 * slew),
+            clamp(g_hdr, vec3<f32>(0.0), vec3<f32>(1.0)),
+            is_light,
+        );
+        col = apply_liquid_glass(col, g_col, in.pos.xy, u.glass_rect0, u.glass_meta.x, is_light);
+        col = apply_liquid_glass(col, g_col, in.pos.xy, u.glass_rect1, u.glass_meta.y, is_light);
     }
 
     // 胶片颗粒 + 8-bit 抖动消除暗部色带
-    let grain = (hash21(in.pos.xy + fract(u.time * 24.0) * 100.0) - 0.5) * (1.8 / 255.0);
+    let grain = (hash21(in.pos.xy + fract(u.time * 24.0) * 100.0) - 0.5) * (1.6 / 255.0);
     col = clamp(col + vec3<f32>(grain), vec3<f32>(0.0), vec3<f32>(1.0));
 
     // Slot 5: 原生分辨率 DisplayList UI & 歌词直通合成（绝不进入 Bloom，永远锐利）

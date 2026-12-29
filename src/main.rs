@@ -39,14 +39,14 @@ use std::thread;
 use std::time::{Duration, Instant};
 use telemetry::Telemetry;
 use ui::cpu_raster::{DisplayList, DisplayRasterizer};
-use ui::{build_ui_display_list, HitZone, UiAction, UiFrameInput, WindowMode};
+use ui::{build_ui_display_list, HitZone, Rect, UiAction, UiFrameInput, WindowMode};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -176,6 +176,8 @@ struct LumaApp {
     ledger: TokenLedger,
     api_key: Option<String>,
     smoke_exit_secs: Option<f32>,
+    screenshot_path: Option<PathBuf>,
+    cli_session_flags: bool,
     initial_inputs: Vec<PathBuf>,
 
     // 严格声明顺序：gfx 必须在 window 之前声明，确保即使意外 unwind 也先释放 DXGI SwapChain 再销毁 HWND
@@ -186,6 +188,14 @@ struct LumaApp {
     rasterizer: DisplayRasterizer,
     display_list: DisplayList,
     hit_zones: Vec<HitZone>,
+    seek_bar: Rect,
+    volume_bar: Rect,
+    glass_rect0: Rect,
+    glass_rect1: Rect,
+    glass_radius0: f32,
+    glass_radius1: f32,
+    split_scrim: f32,
+    lyrics_on_right: bool,
     ui_dirty: bool,
 
     // Workers
@@ -216,11 +226,20 @@ struct LumaApp {
     modifiers: ModifiersState,
     cursor_pos: (f32, f32),
     last_mouse_move: Instant,
+    last_drag_click: Option<Instant>,
+    dragging_seek: bool,
+    dragging_volume: bool,
+    muted: bool,
+    pre_mute_volume: f32,
     controls_alpha: f32,
+    cover_scale: f32,
+    vinyl_angle: f32,
+    lyric_scroll_pos: f32,
     show_hud: bool,
+    show_ai_popover: bool,
     show_library: bool,
     show_settings: bool,
-    show_mood_input: bool,
+    mood_focused: bool,
     mood_text: String,
     ime_preedit: String,
     library_scroll: usize,
@@ -239,11 +258,18 @@ struct LumaApp {
 }
 
 impl LumaApp {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         paths: AppPaths,
         config: AppConfig,
         initial_inputs: Vec<PathBuf>,
         smoke_exit_secs: Option<f32>,
+        screenshot_path: Option<PathBuf>,
+        cli_session_flags: bool,
+        open_ai: bool,
+        open_library: bool,
+        open_settings: bool,
+        start_light: bool,
     ) -> Self {
         let cache = Arc::new(CacheManager::new(paths.clone(), config.cache_limit_mb));
         let ledger = TokenLedger::load(&paths.ledger_file());
@@ -268,12 +294,23 @@ impl LumaApp {
 
         let mut queue = PlayQueue::new(0x104A_2026);
         if let Some(idx) = LibraryIndex::load(&paths.library_index()) {
-            if !idx.tracks.is_empty() {
-                queue.set_tracks(idx.tracks, 0);
+            // 自动过滤已删除/移动的失效临时文件路径，防止启动弹出错误提示
+            let valid: Vec<TrackEntry> = idx.tracks.into_iter().filter(|t| t.path.exists()).collect();
+            if !valid.is_empty() {
+                queue.set_tracks(valid, 0);
             }
         }
 
-        let default_scene = default_synth_scene();
+        let mut default_scene = default_synth_scene();
+        let initial_palette = if start_light {
+            default_scene.theme.surface_mode = SurfaceMode::Light;
+            default_scene.theme.palette.id = "paper_sumi_light".into();
+            default_scene.base_layers[0].layer_type = "ink_bleed".into();
+            CURATED_PALETTES[18]
+        } else {
+            CURATED_PALETTES[0]
+        };
+        let pre_vol = config.volume.max(0.2);
         let now = Instant::now();
         Self {
             paths,
@@ -282,6 +319,8 @@ impl LumaApp {
             ledger,
             api_key,
             smoke_exit_secs,
+            screenshot_path,
+            cli_session_flags,
             initial_inputs,
             window: None,
             hwnd: 0,
@@ -290,6 +329,14 @@ impl LumaApp {
             rasterizer: DisplayRasterizer::new(),
             display_list: DisplayList::default(),
             hit_zones: Vec::new(),
+            seek_bar: Rect::default(),
+            volume_bar: Rect::default(),
+            glass_rect0: Rect::default(),
+            glass_rect1: Rect::default(),
+            glass_radius0: 20.0,
+            glass_radius1: 16.0,
+            split_scrim: 0.0,
+            lyrics_on_right: true,
             ui_dirty: true,
             dir_tx,
             dir_rx,
@@ -303,7 +350,7 @@ impl LumaApp {
             current_raw_lrc: String::new(),
             current_cover: None,
             reconciler: SceneReconciler::new(default_scene),
-            current_palette: CURATED_PALETTES[0],
+            current_palette: initial_palette,
             fired_cues: HashSet::new(),
             cue_pulse: 0.0,
             burst_impulse: 0.0,
@@ -314,11 +361,20 @@ impl LumaApp {
             modifiers: ModifiersState::empty(),
             cursor_pos: (0.0, 0.0),
             last_mouse_move: now,
+            last_drag_click: None,
+            dragging_seek: false,
+            dragging_volume: false,
+            muted: false,
+            pre_mute_volume: pre_vol,
             controls_alpha: 1.0,
+            cover_scale: 1.0,
+            vinyl_angle: 0.0,
+            lyric_scroll_pos: 0.0,
             show_hud: false,
-            show_library: false,
-            show_settings: false,
-            show_mood_input: false,
+            show_ai_popover: open_ai,
+            show_library: open_library,
+            show_settings: open_settings,
+            mood_focused: false,
             mood_text: String::new(),
             ime_preedit: String::new(),
             library_scroll: 0,
@@ -351,7 +407,9 @@ impl LumaApp {
     }
 
     fn save_config(&self) {
-        let _ = self.config.save_atomic(&self.paths.config_file());
+        if !self.cli_session_flags {
+            let _ = self.config.save_atomic(&self.paths.config_file());
+        }
     }
 
     /// 规范退出流程：先等待 GPU 空闲并释放 DXGI SwapChain，再停止音频并关闭窗口。
@@ -415,7 +473,7 @@ impl LumaApp {
         // 3. 场景 0ms 零等待接管：优先命中缓存，否则本地规则导演立即接管
         let lhash = lyrics_content_hash(&self.current_raw_lrc);
         let cover_hint = self.current_cover.as_ref().map(|c| c.palette_hint);
-        if !force_regenerate && custom_mood.is_none() {
+        if !force_regenerate && custom_mood.is_none() && !self.prefer_light_surface() {
             if let Some(cached_scene) = self.cache.load_best_scene(&track.track_id, &lhash) {
                 self.reconciler = SceneReconciler::new(cached_scene);
                 self.ui_dirty = true;
@@ -544,19 +602,19 @@ impl LumaApp {
         if let Some(win) = &self.window {
             match self.window_mode {
                 WindowMode::Immersive => {
-                    let _ = win.request_inner_size(LogicalSize::new(1160.0, 720.0));
-                    win.set_decorations(true);
+                    let _ = win.request_inner_size(LogicalSize::new(1180.0, 740.0));
+                    win.set_decorations(false);
                     win32::set_window_overlay_flags(self.hwnd, false, false);
                     win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, false);
                 }
                 WindowMode::MiniBar => {
-                    let _ = win.request_inner_size(LogicalSize::new(380.0, 76.0));
+                    let _ = win.request_inner_size(LogicalSize::new(400.0, 84.0));
                     win.set_decorations(false);
                     win32::set_window_overlay_flags(self.hwnd, true, false);
                     win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, true);
                 }
                 WindowMode::DesktopLyrics => {
-                    let _ = win.request_inner_size(LogicalSize::new(760.0, 92.0));
+                    let _ = win.request_inner_size(LogicalSize::new(780.0, 96.0));
                     win.set_decorations(false);
                     win32::set_window_overlay_flags(self.hwnd, true, false);
                     self.set_toast("桌面歌词模式（再按 T 返回主界面）");
@@ -566,7 +624,56 @@ impl LumaApp {
         self.ui_dirty = true;
     }
 
-    fn handle_ui_action(&mut self, action: UiAction) {
+    fn seek_to_ms(&mut self, target_ms: u64) {
+        if let Some(audio) = &self.audio {
+            audio.send(AudioCommand::SeekMs(target_ms));
+            let raw = audio.shared.snapshot();
+            self.smooth.snap_on_seek(&raw);
+        }
+        self.fired_cues.clear();
+        self.cue_pulse = 0.0;
+        self.ui_dirty = true;
+    }
+
+    fn apply_volume(&mut self, vol: f32) {
+        let v = vol.clamp(0.0, 1.0);
+        self.muted = v <= 0.001;
+        if v > 0.001 {
+            self.pre_mute_volume = v;
+        }
+        self.config.volume = v;
+        if let Some(audio) = &self.audio {
+            audio.send(AudioCommand::SetVolume(v));
+        }
+        self.save_config();
+        self.ui_dirty = true;
+    }
+
+    fn resize_edge_at(&self, mx: f32, my: f32) -> Option<ResizeDirection> {
+        if self.window_mode != WindowMode::Immersive {
+            return None;
+        }
+        let w = self.rasterizer.width as f32;
+        let h = self.rasterizer.height as f32;
+        let m = 7.0;
+        let left = mx <= m;
+        let right = mx >= w - m;
+        let top = my <= m;
+        let bottom = my >= h - m;
+        match (left, right, top, bottom) {
+            (true, _, true, _) => Some(ResizeDirection::NorthWest),
+            (_, true, true, _) => Some(ResizeDirection::NorthEast),
+            (true, _, _, true) => Some(ResizeDirection::SouthWest),
+            (_, true, _, true) => Some(ResizeDirection::SouthEast),
+            (true, _, _, _) => Some(ResizeDirection::West),
+            (_, true, _, _) => Some(ResizeDirection::East),
+            (_, _, true, _) => Some(ResizeDirection::North),
+            (_, _, _, true) => Some(ResizeDirection::South),
+            _ => None,
+        }
+    }
+
+    fn handle_ui_action(&mut self, action: UiAction, event_loop: &ActiveEventLoop) {
         match action {
             UiAction::TogglePlay => {
                 if let Some(audio) = &self.audio {
@@ -588,31 +695,18 @@ impl LumaApp {
                 self.queue.set_mode(next);
                 self.set_toast(format!("播放模式: {}", next.label()));
             }
-            UiAction::SeekFraction(f10000) => {
-                let dur = self
-                    .queue
-                    .current()
-                    .map(|t| t.duration_ms)
-                    .or_else(|| self.current_analysis.as_ref().map(|a| a.duration_ms))
-                    .unwrap_or(60_000);
-                let target_ms = (dur as u128 * f10000 as u128 / 10_000) as u64;
-                if let Some(audio) = &self.audio {
-                    audio.send(AudioCommand::SeekMs(target_ms));
-                    let raw = audio.shared.snapshot();
-                    self.smooth.snap_on_seek(&raw);
+            UiAction::SeekMs(target_ms) => self.seek_to_ms(target_ms),
+            UiAction::ToggleMute => {
+                if self.muted || self.config.volume <= 0.005 {
+                    let restore = self.pre_mute_volume.clamp(0.15, 1.0);
+                    self.apply_volume(restore);
+                } else {
+                    self.pre_mute_volume = self.config.volume;
+                    self.muted = true;
+                    if let Some(audio) = &self.audio {
+                        audio.send(AudioCommand::SetVolume(0.0));
+                    }
                 }
-                // Seek 无状态语义：清空并忽略之前跳过的 cues，绝不一次性炸开历史爆发
-                self.fired_cues.clear();
-                self.cue_pulse = 0.0;
-                self.ui_dirty = true;
-            }
-            UiAction::SetVolume(pct) => {
-                let v = (pct as f32 / 100.0).clamp(0.0, 1.0);
-                self.config.volume = v;
-                if let Some(audio) = &self.audio {
-                    audio.send(AudioCommand::SetVolume(v));
-                }
-                self.save_config();
             }
             UiAction::OpenFiles => {
                 let files = win32::pick_audio_files();
@@ -626,27 +720,66 @@ impl LumaApp {
                 }
             }
             UiAction::TogglePureMode => self.toggle_pure_mode(),
-            UiAction::ToggleMiniBar => self.toggle_window_mode(WindowMode::MiniBar),
+            UiAction::ToggleMiniBar => {
+                self.show_ai_popover = false;
+                self.show_library = false;
+                self.show_settings = false;
+                self.toggle_window_mode(WindowMode::MiniBar);
+            }
             UiAction::ToggleDesktopLyrics => {
+                self.show_ai_popover = false;
+                self.show_library = false;
+                self.show_settings = false;
                 self.config.desktop_lyrics = !self.config.desktop_lyrics;
                 self.toggle_window_mode(WindowMode::DesktopLyrics);
+            }
+            UiAction::ToggleAiPopover => {
+                self.show_ai_popover = !self.show_ai_popover;
+                if self.show_ai_popover {
+                    self.show_library = false;
+                    self.show_settings = false;
+                } else {
+                    self.mood_focused = false;
+                    if let Some(win) = &self.window {
+                        win.set_ime_allowed(false);
+                    }
+                }
             }
             UiAction::ToggleLibraryDrawer => {
                 self.show_library = !self.show_library;
                 if self.show_library {
                     self.show_settings = false;
+                    self.show_ai_popover = false;
+                    self.mood_focused = false;
                 }
             }
             UiAction::ToggleSettingsDrawer => {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
                     self.show_library = false;
+                    self.show_ai_popover = false;
+                    self.mood_focused = false;
                 }
             }
-            UiAction::ToggleMoodInput => {
-                self.show_mood_input = !self.show_mood_input;
+            UiAction::FocusMoodInput => {
+                self.show_ai_popover = true;
+                self.show_library = false;
+                self.show_settings = false;
+                self.mood_focused = true;
                 if let Some(win) = &self.window {
-                    win.set_ime_allowed(self.show_mood_input);
+                    win.set_ime_allowed(true);
+                }
+            }
+            UiAction::PreviewPalette(idx) => {
+                if let Some(pal) = CURATED_PALETTES.get(idx) {
+                    self.reconciler.scene.theme.palette.id = pal.id.into();
+                    self.reconciler.scene.theme.surface_mode = pal.surface;
+                    if pal.surface == SurfaceMode::Light {
+                        if let Some(bg) = self.reconciler.scene.base_layers.first_mut() {
+                            bg.layer_type = "ink_bleed".into();
+                        }
+                    }
+                    self.set_toast(format!("预览色板: {}", pal.name));
                 }
             }
             UiAction::RegenerateLlm => {
@@ -655,7 +788,8 @@ impl LumaApp {
                 } else {
                     Some(self.mood_text.trim().to_string())
                 };
-                self.show_mood_input = false;
+                self.mood_focused = false;
+                self.show_ai_popover = false;
                 if let Some(win) = &self.window {
                     win.set_ime_allowed(false);
                 }
@@ -831,6 +965,37 @@ impl LumaApp {
             UiAction::CheckUpdates => {
                 let _ = self.dir_tx.send(DirectorJob::CheckUpdates);
                 self.set_toast("正在手动检查新版本...");
+            }
+            UiAction::WindowMinimize => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(true);
+                }
+            }
+            UiAction::WindowToggleMaximize => {
+                if let Some(w) = &self.window {
+                    w.set_maximized(!w.is_maximized());
+                }
+            }
+            UiAction::WindowClose => {
+                self.shutdown(event_loop);
+            }
+            UiAction::DragWindow => {
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_drag_click
+                    .map(|t| now.duration_since(t) < Duration::from_millis(320))
+                    .unwrap_or(false);
+                if is_dbl && self.window_mode == WindowMode::Immersive {
+                    self.last_drag_click = None;
+                    if let Some(w) = &self.window {
+                        w.set_maximized(!w.is_maximized());
+                    }
+                } else {
+                    self.last_drag_click = Some(now);
+                    if let Some(w) = &self.window {
+                        let _ = w.drag_window();
+                    }
+                }
             }
         }
         self.ui_dirty = true;
@@ -1093,6 +1258,12 @@ impl LumaApp {
             swirl,
             burst_impulse: self.burst_impulse,
             tier: self.governor.tier,
+            glass_rect0: self.glass_rect0.to_arr(),
+            glass_rect1: self.glass_rect1.to_arr(),
+            glass_radius0: self.glass_radius0,
+            glass_radius1: self.glass_radius1,
+            split_scrim: self.split_scrim,
+            lyrics_on_right: self.lyrics_on_right,
         }
     }
 }
@@ -1102,9 +1273,11 @@ impl ApplicationHandler for LumaApp {
         if self.window.is_some() {
             return;
         }
+        // 无边框一体化窗口（流光铺满全窗，结合 Windows 11 DWM 原生圆角与顶栏拖拽）
         let attrs = Window::default_attributes()
-            .with_title("Luma Music — EFX Intelligent Stage")
-            .with_inner_size(LogicalSize::new(1160.0, 720.0));
+            .with_title("Luma Music")
+            .with_decorations(false)
+            .with_inner_size(LogicalSize::new(1180.0, 740.0));
 
         let window = match event_loop.create_window(attrs) {
             Ok(w) => Arc::new(w),
@@ -1196,8 +1369,44 @@ impl ApplicationHandler for LumaApp {
                 self.ingest_paths(vec![path]);
             }
             WindowEvent::CursorMoved { position, .. } => {
-                self.cursor_pos = (position.x as f32, position.y as f32);
+                let mx = position.x as f32;
+                let my = position.y as f32;
+                self.cursor_pos = (mx, my);
                 self.last_mouse_move = Instant::now();
+
+                if self.dragging_seek && self.seek_bar.w > 1.0 {
+                    let frac = ((mx - self.seek_bar.x) / self.seek_bar.w).clamp(0.0, 1.0);
+                    let dur = self
+                        .queue
+                        .current()
+                        .map(|t| t.duration_ms)
+                        .or_else(|| self.current_analysis.as_ref().map(|a| a.duration_ms))
+                        .unwrap_or(60_000);
+                    self.seek_to_ms((dur as f32 * frac) as u64);
+                } else if self.dragging_volume && self.volume_bar.w > 1.0 {
+                    let frac = ((mx - self.volume_bar.x) / self.volume_bar.w).clamp(0.0, 1.0);
+                    self.apply_volume(frac);
+                } else if let Some(w) = &self.window {
+                    let cursor = match self.resize_edge_at(mx, my) {
+                        Some(ResizeDirection::East | ResizeDirection::West) => CursorIcon::EwResize,
+                        Some(ResizeDirection::North | ResizeDirection::South) => CursorIcon::NsResize,
+                        Some(ResizeDirection::NorthWest | ResizeDirection::SouthEast) => CursorIcon::NwseResize,
+                        Some(ResizeDirection::NorthEast | ResizeDirection::SouthWest) => CursorIcon::NeswResize,
+                        None => {
+                            let over_interactive = self.seek_bar.contains(mx, my)
+                                || self.volume_bar.contains(mx, my)
+                                || self.hit_zones.iter().rev().any(|h| {
+                                    h.contains(mx, my) && h.action != UiAction::DragWindow
+                                });
+                            if over_interactive {
+                                CursorIcon::Pointer
+                            } else {
+                                CursorIcon::Default
+                            }
+                        }
+                    };
+                    w.set_cursor(cursor);
+                }
                 self.ui_dirty = true;
             }
             WindowEvent::MouseWheel { delta, .. } if self.show_library => {
@@ -1214,17 +1423,69 @@ impl ApplicationHandler for LumaApp {
                 self.ui_dirty = true;
             }
             WindowEvent::MouseInput {
+                state: ElementState::Released,
+                button: MouseButton::Left,
+                ..
+            } => {
+                self.dragging_seek = false;
+                self.dragging_volume = false;
+            }
+            WindowEvent::MouseInput {
                 state: ElementState::Pressed,
                 button: MouseButton::Left,
                 ..
             } => {
                 self.last_mouse_move = Instant::now();
                 let (mx, my) = self.cursor_pos;
+                // 1. 优先响应无边框边缘缩放
+                if let Some(dir) = self.resize_edge_at(mx, my) {
+                    if let Some(w) = &self.window {
+                        let _ = w.drag_resize_window(dir);
+                    }
+                    return;
+                }
+                // 2. 连续进度条 / 音量条点击与拖拽
+                if self.seek_bar.contains(mx, my) && !self.show_library && !self.show_settings && !self.show_ai_popover {
+                    self.dragging_seek = true;
+                    let frac = ((mx - self.seek_bar.x) / self.seek_bar.w).clamp(0.0, 1.0);
+                    let dur = self
+                        .queue
+                        .current()
+                        .map(|t| t.duration_ms)
+                        .or_else(|| self.current_analysis.as_ref().map(|a| a.duration_ms))
+                        .unwrap_or(60_000);
+                    self.seek_to_ms((dur as f32 * frac) as u64);
+                    return;
+                }
+                if self.volume_bar.contains(mx, my) && !self.show_library && !self.show_settings && !self.show_ai_popover {
+                    self.dragging_volume = true;
+                    let frac = ((mx - self.volume_bar.x) / self.volume_bar.w).clamp(0.0, 1.0);
+                    self.apply_volume(frac);
+                    return;
+                }
+                // 3. 命中 UI 按钮（若点到浮层外部空白则自动收起浮层）
                 if let Some(hit) = self.hit_zones.iter().rev().find(|h| h.contains(mx, my)).cloned() {
-                    self.handle_ui_action(hit.action);
+                    if hit.action != UiAction::FocusMoodInput {
+                        self.mood_focused = false;
+                        if let Some(w) = &self.window {
+                            w.set_ime_allowed(false);
+                        }
+                    }
+                    self.handle_ui_action(hit.action, event_loop);
+                } else if (self.show_ai_popover || self.show_library || self.show_settings)
+                    && !self.glass_rect0.contains(mx, my)
+                {
+                    self.show_ai_popover = false;
+                    self.show_library = false;
+                    self.show_settings = false;
+                    self.mood_focused = false;
+                    if let Some(w) = &self.window {
+                        w.set_ime_allowed(false);
+                    }
+                    self.ui_dirty = true;
                 }
             }
-            WindowEvent::Ime(ime) if self.show_mood_input => {
+            WindowEvent::Ime(ime) if self.mood_focused => {
                 match ime {
                     Ime::Preedit(text, _) => self.ime_preedit = text,
                     Ime::Commit(text) => {
@@ -1237,16 +1498,16 @@ impl ApplicationHandler for LumaApp {
             }
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 self.last_mouse_move = Instant::now();
-                // 灵感输入框激活时优先处理文本与回车
-                if self.show_mood_input {
+                // 灵感输入框聚焦时优先处理中文 IME 与文本输入
+                if self.mood_focused {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         match code {
                             KeyCode::Enter => {
-                                self.handle_ui_action(UiAction::RegenerateLlm);
+                                self.handle_ui_action(UiAction::RegenerateLlm, event_loop);
                                 return;
                             }
                             KeyCode::Escape => {
-                                self.show_mood_input = false;
+                                self.mood_focused = false;
                                 if let Some(w) = &self.window {
                                     w.set_ime_allowed(false);
                                 }
@@ -1274,59 +1535,53 @@ impl ApplicationHandler for LumaApp {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     match code {
                         KeyCode::Space | KeyCode::MediaPlayPause => {
-                            self.handle_ui_action(UiAction::TogglePlay)
+                            self.handle_ui_action(UiAction::TogglePlay, event_loop)
                         }
-                        KeyCode::MediaTrackNext => self.handle_ui_action(UiAction::NextTrack),
-                        KeyCode::MediaTrackPrevious => self.handle_ui_action(UiAction::PrevTrack),
+                        KeyCode::MediaTrackNext => self.handle_ui_action(UiAction::NextTrack, event_loop),
+                        KeyCode::MediaTrackPrevious => self.handle_ui_action(UiAction::PrevTrack, event_loop),
                         KeyCode::ArrowRight => {
                             if self.modifiers.shift_key() {
                                 if let Some(audio) = &self.audio {
                                     let t = audio.shared.audible_time_ms() + 10_000;
-                                    audio.send(AudioCommand::SeekMs(t));
+                                    self.seek_to_ms(t);
                                 }
                             } else {
-                                self.handle_ui_action(UiAction::NextTrack);
+                                self.handle_ui_action(UiAction::NextTrack, event_loop);
                             }
                         }
                         KeyCode::ArrowLeft => {
                             if self.modifiers.shift_key() {
                                 if let Some(audio) = &self.audio {
                                     let t = audio.shared.audible_time_ms().saturating_sub(10_000);
-                                    audio.send(AudioCommand::SeekMs(t));
+                                    self.seek_to_ms(t);
                                 }
                             } else {
-                                self.handle_ui_action(UiAction::PrevTrack);
+                                self.handle_ui_action(UiAction::PrevTrack, event_loop);
                             }
                         }
-                        KeyCode::ArrowUp => {
-                            let pct = ((self.config.volume + 0.05) * 100.0).round() as u32;
-                            self.handle_ui_action(UiAction::SetVolume(pct.min(100)));
-                        }
-                        KeyCode::ArrowDown => {
-                            let pct = ((self.config.volume - 0.05).max(0.0) * 100.0).round() as u32;
-                            self.handle_ui_action(UiAction::SetVolume(pct));
-                        }
+                        KeyCode::ArrowUp => self.apply_volume(self.config.volume + 0.05),
+                        KeyCode::ArrowDown => self.apply_volume(self.config.volume - 0.05),
                         KeyCode::KeyO => {
                             if self.modifiers.shift_key() {
-                                self.handle_ui_action(UiAction::OpenFolder);
+                                self.handle_ui_action(UiAction::OpenFolder, event_loop);
                             } else {
-                                self.handle_ui_action(UiAction::OpenFiles);
+                                self.handle_ui_action(UiAction::OpenFiles, event_loop);
                             }
                         }
-                        KeyCode::KeyP => self.handle_ui_action(UiAction::TogglePureMode),
-                        KeyCode::KeyB => self.handle_ui_action(UiAction::ToggleMiniBar),
-                        KeyCode::KeyT => self.handle_ui_action(UiAction::ToggleDesktopLyrics),
-                        KeyCode::KeyL => self.handle_ui_action(UiAction::ToggleLibraryDrawer),
-                        KeyCode::KeyS => self.handle_ui_action(UiAction::ToggleSettingsDrawer),
-                        KeyCode::KeyI => self.handle_ui_action(UiAction::ToggleMoodInput),
-                        KeyCode::KeyR => self.handle_ui_action(UiAction::RegenerateLlm),
+                        KeyCode::KeyP => self.handle_ui_action(UiAction::TogglePureMode, event_loop),
+                        KeyCode::KeyB => self.handle_ui_action(UiAction::ToggleMiniBar, event_loop),
+                        KeyCode::KeyT => self.handle_ui_action(UiAction::ToggleDesktopLyrics, event_loop),
+                        KeyCode::KeyL => self.handle_ui_action(UiAction::ToggleLibraryDrawer, event_loop),
+                        KeyCode::KeyS => self.handle_ui_action(UiAction::ToggleSettingsDrawer, event_loop),
+                        KeyCode::KeyI => self.handle_ui_action(UiAction::FocusMoodInput, event_loop),
+                        KeyCode::KeyR => self.handle_ui_action(UiAction::RegenerateLlm, event_loop),
                         KeyCode::KeyM => {
                             if let Some(audio) = &self.audio {
                                 audio.send(AudioCommand::UseSynth);
                             }
                         }
-                        KeyCode::BracketLeft => self.handle_ui_action(UiAction::AdjustAvOffset(-20)),
-                        KeyCode::BracketRight => self.handle_ui_action(UiAction::AdjustAvOffset(20)),
+                        KeyCode::BracketLeft => self.handle_ui_action(UiAction::AdjustAvOffset(-20), event_loop),
+                        KeyCode::BracketRight => self.handle_ui_action(UiAction::AdjustAvOffset(20), event_loop),
                         KeyCode::F3 => {
                             self.show_hud = !self.show_hud;
                             self.ui_dirty = true;
@@ -1375,9 +1630,20 @@ impl ApplicationHandler for LumaApp {
             WindowEvent::RedrawRequested => {
                 self.poll_background_messages();
 
-                // 自动化冒烟测试退出检查（--smoke-test=3）
+                // 自动化冒烟测试与视觉自检截图退出检查（--smoke-test=3 --screenshot=...）
                 if let Some(limit) = self.smoke_exit_secs {
                     if self.start_time.elapsed().as_secs_f32() >= limit {
+                        if let Some(shot_path) = self.screenshot_path.take() {
+                            let res = if let Some(gfx) = &self.gfx {
+                                gfx.capture_png(&shot_path)
+                            } else {
+                                self.rasterizer.save_png(&shot_path)
+                            };
+                            match res {
+                                Ok(()) => println!("LUMA_SCREENSHOT_OK path={}", shot_path.display()),
+                                Err(e) => eprintln!("LUMA_SCREENSHOT_ERR {e}"),
+                            }
+                        }
                         let (priv_mb, ws_mb) = win32::query_memory_mb();
                         println!(
                             "LUMA_SMOKE_OK fps={:.1} submit_ms={:.2} priv_mb={:.1} ws_mb={:.1} underruns={} pure={}",
@@ -1508,17 +1774,38 @@ impl ApplicationHandler for LumaApp {
 
                 self.blend_palette_oklab(dt);
 
-                // 定期刷新 UI 脏帧（进度条/逐字涂抹/F3 HUD，控制 CPU 占用极低）
-                let ui_interval_ms = if self.config.pure_mode { 250 } else { 80 };
+                // 封面呼吸缩放（播放 1.0x / 暂停 0.93x）+ 歌词弹簧顺滑滚动 + 黑胶慢转
+                let target_scale = if paused {
+                    0.93
+                } else {
+                    1.0 + if self.effective_reduce_motion() { 0.0 } else { sig.beat_env * 0.012 }
+                };
+                let prev_scale = self.cover_scale;
+                self.cover_scale += (target_scale - self.cover_scale) * (1.0 - (-dt * 7.5).exp());
+                if (self.cover_scale - prev_scale).abs() > 0.0018 {
+                    self.ui_dirty = true;
+                }
+                if !paused && self.current_cover.is_none() && !self.effective_reduce_motion() {
+                    self.vinyl_angle = (self.vinyl_angle + dt * 0.38) % std::f32::consts::TAU;
+                }
+                let target_scroll = active_lyric_idx.unwrap_or(0) as f32;
+                let prev_scroll = self.lyric_scroll_pos;
+                self.lyric_scroll_pos += (target_scroll - self.lyric_scroll_pos) * (1.0 - (-dt * 6.8).exp());
+                if (self.lyric_scroll_pos - prev_scroll).abs() > 0.004 {
+                    self.ui_dirty = true;
+                }
+
+                // 定期刷新 UI 脏帧（进度条/逐字柔羽化亮起/平滑滚词，控制 CPU 占用极低）
+                let ui_interval_ms = if self.config.pure_mode { 220 } else { 42 };
                 if self.ui_dirty || now.duration_since(self.last_ui_refresh).as_millis() >= ui_interval_ms {
                     self.last_ui_refresh = now;
                     self.ui_dirty = false;
                     let (priv_mb, ws_mb) = win32::query_memory_mb();
                     let cur_track = self.queue.current();
-                    let title = cur_track.map(|t| t.title.as_str()).unwrap_or("Synth Demo (120 BPM)");
+                    let title = cur_track.map(|t| t.title.as_str()).unwrap_or("Nocturne in Glass");
                     let artist = cur_track
                         .map(|t| t.artist.as_str())
-                        .unwrap_or("Luma Built-in Test Source");
+                        .unwrap_or("Luma Built-in Ambient Synth");
                     let fmt_badge = cur_track.map(|t| t.format_label.as_str()).unwrap_or("SYNTH · 48kHz");
                     let dur_ms = cur_track.map(|t| t.duration_ms).unwrap_or(0);
                     let dev_name = self
@@ -1535,11 +1822,17 @@ impl ApplicationHandler for LumaApp {
                         window_mode: self.window_mode,
                         pure_mode: self.config.pure_mode,
                         paused,
+                        muted: self.muted,
                         controls_alpha: self.controls_alpha,
+                        cursor_pos: self.cursor_pos,
+                        cover_scale: self.cover_scale,
+                        vinyl_angle: self.vinyl_angle,
+                        lyric_scroll_pos: self.lyric_scroll_pos,
                         show_hud: self.show_hud,
+                        show_ai_popover: self.show_ai_popover,
                         show_library: self.show_library,
                         show_settings: self.show_settings,
-                        show_mood_input: self.show_mood_input,
+                        mood_focused: self.mood_focused,
                         mood_text: &self.mood_text,
                         ime_preedit: &self.ime_preedit,
                         library_scroll: self.library_scroll,
@@ -1572,6 +1865,14 @@ impl ApplicationHandler for LumaApp {
 
                     let out = build_ui_display_list(&inp, &mut self.display_list);
                     self.hit_zones = out.hits;
+                    self.seek_bar = out.seek_bar;
+                    self.volume_bar = out.volume_bar;
+                    self.glass_rect0 = out.glass_rect0;
+                    self.glass_rect1 = out.glass_rect1;
+                    self.glass_radius0 = out.glass_radius0;
+                    self.glass_radius1 = out.glass_radius1;
+                    self.split_scrim = out.split_scrim;
+                    self.lyrics_on_right = out.lyrics_on_right;
 
                     let clear_rgba = if self.config.pure_mode {
                         if self.current_palette.surface == SurfaceMode::Light {
@@ -2055,15 +2356,37 @@ fn main() {
     let mut config = AppConfig::load(&paths.config_file());
     let mut initial_inputs = Vec::new();
     let mut smoke_exit_secs = None;
+    let mut screenshot_path = None;
+    let mut cli_session_flags = false;
+    let mut open_ai = false;
+    let mut open_library = false;
+    let mut open_settings = false;
+    let mut start_light = false;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         if let Some(secs) = arg.strip_prefix("--smoke-test=") {
             smoke_exit_secs = secs.parse::<f32>().ok();
+            cli_session_flags = true;
         } else if arg == "--smoke-test" {
             smoke_exit_secs = Some(3.0);
+            cli_session_flags = true;
+        } else if let Some(sp) = arg.strip_prefix("--screenshot=") {
+            screenshot_path = Some(PathBuf::from(sp));
+            cli_session_flags = true;
         } else if arg == "--pure" {
             config.pure_mode = true;
+            cli_session_flags = true;
+        } else if arg == "--open-ai" {
+            open_ai = true;
+        } else if arg == "--open-library" {
+            open_library = true;
+        } else if arg == "--open-settings" {
+            open_settings = true;
+        } else if arg == "--light" {
+            start_light = true;
+            config.user_surface_pref = "light".into();
+            cli_session_flags = true;
         } else if arg == "--set-api-key" {
             if let Some(key) = args.next() {
                 match win32::save_api_key(&paths.secrets_file(), &key) {
@@ -2086,7 +2409,18 @@ fn main() {
     };
     event_loop.set_control_flow(ControlFlow::Poll);
 
-    let mut app = LumaApp::new(paths, config, initial_inputs, smoke_exit_secs);
+    let mut app = LumaApp::new(
+        paths,
+        config,
+        initial_inputs,
+        smoke_exit_secs,
+        screenshot_path,
+        cli_session_flags,
+        open_ai,
+        open_library,
+        open_settings,
+        start_light,
+    );
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[Luma] 事件循环异常退出: {e}");
     }
