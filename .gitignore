@@ -1,0 +1,46 @@
+# Rust & build artifacts
+/target/
+/dist/
+*.exe
+*.pdb
+*.dll
+*.lib
+*.exp
+
+# Local private machine docs, secrets, and configs
+docs/*环境说明*.md
+docs/*.local.md
+scripts/*.local.*
+!scripts/*.local.example.*
+.workbuddy/
+.env
+.env.*
+*.dpapi
+secrets.*
+/data/
+
+# Backup drafts
+*备份.md
+
+# Local audio / model files (never commit media or GGUF weights)
+*.mp3
+*.flac
+*.wav
+*.ape
+*.m4a
+*.ogg
+*.opus
+*.wv
+*.lrc
+*.cue
+*.gguf
+*.safetensors
+
+# OS & editor clutter
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+.vscode/
+.idea/
