@@ -142,8 +142,8 @@ fn scene_fs(in: VsOut) -> @location(0) vec4<f32> {
         let paper = (value_noise(in.pos.xy * 0.35) - 0.5) * 0.028;
         if (is_light > 0.5) {
             let ink = mix(u.col_primary.rgb, u.col_secondary.rgb, q.y);
-            hdr = mix(u.col_bg.rgb + vec3<f32>(paper), ink, wash * (0.34 + energy * 0.20));
-            hdr = mix(hdr, u.col_accent.rgb, smoothstep(0.72, 0.94, cloud) * (0.20 + cue * 0.28));
+            hdr = mix(u.col_bg.rgb + vec3<f32>(paper * 0.65), ink, wash * (0.20 + energy * 0.12));
+            hdr = mix(hdr, u.col_accent.rgb, smoothstep(0.76, 0.96, cloud) * (0.12 + cue * 0.18));
         } else {
             let radial = exp(-dot(p, p) * 1.65);
             hdr += mix(u.col_primary.rgb, u.col_secondary.rgb, q.y) * wash * radial * (0.36 + bright * 0.30);
@@ -207,17 +207,17 @@ fn scene_fs(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // Slot 2: silk_ribbon
+    // Slot 2: silk_ribbon（极柔雾感丝带，浅色模式保持柔和宣纸层次，不割裂画面）
     if (u.fg_flags.z > 0.5) {
-        let y1 = 0.08 * sin(p.x * 3.8 + u.time * 0.85) * (0.6 + bass * 0.9)
-               + 0.03 * cos(p.x * 7.5 - u.time * 1.2) * mid;
+        let y1 = 0.07 * sin(p.x * 2.8 + u.time * 0.65) * (0.5 + bass * 0.6)
+               + 0.025 * cos(p.x * 5.2 - u.time * 0.9) * mid;
         let d1 = abs(p.y - y1);
-        let silk = exp(-d1 * 28.0) * 0.42 + exp(-d1 * 120.0) * 0.90;
-        let scol = mix(u.col_primary.rgb, u.col_accent.rgb, 0.5 + 0.5 * sin(p.x * 2.5 + u.time * 0.4));
+        let silk = exp(-d1 * 16.0) * 0.24 + exp(-d1 * 55.0) * 0.35;
+        let scol = mix(u.col_primary.rgb, u.col_accent.rgb, 0.5 + 0.5 * sin(p.x * 2.2 + u.time * 0.35));
         if (is_light > 0.5) {
-            hdr = mix(hdr, scol, clamp(silk * 0.48, 0.0, 0.75));
+            hdr = mix(hdr, scol, clamp(silk * 0.20, 0.0, 0.28));
         } else {
-            hdr += scol * silk * (0.70 + rms * 0.55 + cue * 0.45);
+            hdr += scol * silk * (0.48 + rms * 0.38 + cue * 0.30);
         }
     }
 

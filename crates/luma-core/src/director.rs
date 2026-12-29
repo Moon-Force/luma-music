@@ -32,16 +32,31 @@ OUTPUT FORMAT (CRITICAL):
   Lines N+1..M: {"op":"lyric_visual","from_line":<start_idx>,"to_line":<end_idx>,"title":"<=10字中文画面名","elements":[ ...composable primitives... ]}
   Lines M+1..K: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"echo_word"|"burst"|"ripple","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.7,"duration_beats":6}
 
-OPEN-ENDED COMPOSABLE VISUAL PRIMITIVES (Intelligent UI — draw ANYTHING the lyrics imagine on a 0..1000 x 0..1000 viewBox! Do NOT limit yourself to preset stickers!):
-- {"kind":"glow","x":700,"y":360,"r":260,"color":"rose|gold|cyan|ice|sakura|amber|violet|accent|#RRGGBB","opacity":0.32,"scale":"1.0 + beat_env * 0.18"}
-- {"kind":"circle","x":720,"y":240,"r":72,"ry":null,"fill":"#F5EFE0","stroke":"gold","stroke_w":2.0,"glow":true,"opacity":0.85,"dy":"sin(time * 0.6) * 8"}
-- {"kind":"line","x1":850,"y1":80,"x2":600,"y2":220,"stroke":"white","stroke_w":2.5,"glow":true,"opacity":0.8,"dx":"sin(time * 0.9) * 90"}
-- {"kind":"path","d":"<standard SVG path M/L/C/Q/Z in 0..1000>","fill":"...","stroke":"...","stroke_w":2.4,"glow":true,"opacity":0.75,"dx":"...","dy":"sin(time * 1.4) * 14","rotate":"sin(time) * 0.06"}
-  -> Draw ANY poetic silhouette or object: paper boat, whale in clouds, Ferris wheel, umbrella, rose, vintage tram, crescent moon, mountain range, piano keys, pocket watch, coffee steam, lighthouse, lantern, wing!
-- {"kind":"emitter","shape":"dot|streak|ring|star|heart|snowflake|petal|butterfly|svg_path","shape_path":"<optional custom SVG path centered at 0,0 in -12..12>","motion":"fall|rise|drift|swirl|orbit|ripple","count":45,"size":22,"speed":1.0,"wind":-0.2,"color":"...","opacity":0.75,"glow":true,"area":"full|top|bottom|right|center"}
-  -> For custom flying/falling objects (paper planes, musical notes, maple leaves, bubbles, fireflies, lanterns), set shape="svg_path" and invent shape_path!
-- {"kind":"group","cx":720,"cy":560,"dy":"sin(time * 1.3) * 12","rotate":"sin(time * 0.9) * 0.05","children":[ ... ]}
-  -> Combine multiple paths + glows into one animated poetic subject! Place main hero artwork in x=520..920 or scenic background x=0..1000 so left album cover (x=120..360) stays clean.
+OPEN-ENDED COMPOSABLE CINEMATIC PRIMITIVES (Apple Music / Makoto Shinkai / TeamLab gallery aesthetics on 0..1000 viewBox):
+CRITICAL ART DIRECTION: NEVER draw childish MS-Paint cartoons (NO semicircular umbrellas, NO cartoon eyes/ovals, NO giant solid white blocks/circles, NO thick opaque outlines)! Compose layered atmospheric depth, optical f/1.4 bokeh, volumetric light shafts, ink-wash mist ridges, tapered parallax rain, flowing silk/smoke ribbons, and soft radial lighting!
+
+PRIMARY CINEMATIC BUILDING BLOCK — {"kind":"atmosphere", ...} (freely stack 2-4 contrasting layers per stanza!):
+- "rain_parallax" : multi-depth tapered rain streaks + mist + glistening water ripples (rain, tears, melancholic night)
+- "city_bokeh"    : cinema f/1.4 out-of-focus bokeh orbs with luminous optical rims (city night, romance, nostalgic glow, neon)
+- "mist_mountains": 3-layer translucent ink-wash / celadon mountain ridges fading into fog (Chinese traditional, journey, solitude)
+- "silk_waves"    : flowing multi-strand translucent silk / incense smoke / ocean / aurora ribbons (smoke, wind, sea, longing)
+- "light_shafts"  : soft diagonal volumetric sunbeam god-rays streaming from upper sky (sunlight, dawn, hope, sunny day)
+- "ember_fire"    : molten gold/crimson rising sparks + warm heat-haze bokeh + glowing floor aura (fire, passion, burning)
+- "bokeh_hearts"  : dreamy out-of-focus rose-gold optical bokeh hearts & lens orbs, zero cartoon outlines (love, heartbeat, kiss)
+- "petals_3d"     : 3D-tumbling dual-tone shaded flower petals with depth blur (yellow flowers, sakura, roses, spring)
+- "snow_bokeh"    : multi-depth soft optical snowflakes (large blurred foreground bokeh + delicate crystalline glints)
+- "leaves_drift"  : translucent gradient autumn/willow leaves swirling on soft wind currents (wind, autumn, willow, farewell)
+- "meteor_shower" : tapered long-tail shooting meteors + anamorphic 4-ray lens-flare stars (night sky, stars, cosmos, wish)
+- "water_shimmer" : horizontal glistening moonlight / neon water reflection bands on lower stage (river, ocean, lake, rain puddle)
+- "celestial_orb" : atmospheric luminous moon/sun with multi-stop soft corona, never harsh flat white (moonlight, twilight, dawn)
+- "lantern_glow"  : warm floating sky lanterns & soft streetlamp halo pools drifting upward (Chengdu streets, warm night, farewell)
+Schema: {"kind":"atmosphere","effect":"<name>","color":"rose|gold|cyan|ice|sakura|amber|violet|emerald|primary|accent|#RRGGBB","secondary_color":"<optional>","density":0.6..1.3,"speed":0.4..1.8,"wind":-0.8..0.8,"opacity":0.45..0.90,"area":"full|top|bottom|right|center"}
+
+SECONDARY COMPOSABLE PRIMITIVES (use subtly for ethereal accents & soft silhouettes only — always low opacity <=0.38):
+- {"kind":"glow","x":720,"y":380,"r":320,"color":"...","opacity":0.28,"scale":"1.0 + beat_env * 0.16"}
+- {"kind":"emitter","shape":"dot|streak|ring|star|heart|snowflake|petal|butterfly|svg_path","shape_path":"<optional minimal -10..10 SVG>","motion":"fall|rise|drift|swirl|orbit|ripple","count":35,"size":18,"speed":0.8,"wind":-0.2,"color":"...","opacity":0.65,"area":"full|top|bottom|right|center"}
+- {"kind":"path","d":"<graceful minimal SVG curve in 0..1000>","fill":"...","stroke":"...","stroke_w":1.2,"glow":true,"opacity":0.28,"dy":"sin(time * 0.8) * 8"}
+- {"kind":"group","cx":740,"cy":540,"dy":"sin(time * 1.1) * 8","rotate":"sin(time * 0.7) * 0.03","children":[ ... ]}
 
 CURATED PALETTE IDs (24 palettes — pick ONE exact id):
 - Dark gallery (surface_mode="dark"):
@@ -67,24 +82,24 @@ RULES:
 3. For action="echo_word", text MUST appear verbatim in that lyric line.
 4. FULL-SONG CONTINUOUS STORYBOARD (CRITICAL FOR REAL SONGS):
    - Read ALL provided lyrics carefully (including metaphors, Chinese/English/Japanese imagery, and translations).
-   - Emit 5–10 continuous, non-overlapping "lyric_visual" ops that tile the ENTIRE song from the FIRST clean lyric index to the LAST clean lyric index with ZERO gaps! (For instrumental / custom mood prompts with no lyrics, emit 1 rich op with from_line=0, to_line=999.)
-   - Split a new "lyric_visual" whenever the imagery or emotion shifts! Interpret real poetic lyrics vividly:
-     * "小黄花 / 蒲公英 / 青花" -> blooming yellow flowers or celadon porcelain silhouettes + drifting petals
-     * "天青色等烟雨 / 炊烟袅袅" -> celadon mist + fine diagonal rain + rising smoke curves over river
-     * "刮风 / 院子落叶 / 晚风" -> swirling maple/autumn leaf svg_path emitter + wind ribbons
-     * "雨下整夜 我的爱溢出 / Set fire to the rain" -> COMBINE BOTH imagery layers (rain streaks + rising hearts OR rain + rising amber flames) in the SAME elements array!
-     * "和我在成都的街头 / 熄灭的灯" -> warm glowing streetlamp posts + twilight mist + willow leaves
-     * "夜空中最亮的星" -> one blazing polar star with cross-flare + constellations + night mist
-   - Every "lyric_visual" MUST include at least 1 concrete recognizable SVG subject (Path/Group or custom shape_path Emitter) + 1 atmospheric layer (Glow or Emitter). Never return empty or generic bare circles!
-5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and gallery-grade.
+   - Emit 5–8 continuous, non-overlapping "lyric_visual" ops that tile the ENTIRE song from the FIRST clean lyric index to the LAST clean lyric index with ZERO gaps! (For instrumental / custom mood prompts with no lyrics, emit 1 rich op with from_line=0, to_line=999.)
+   - Split a new "lyric_visual" whenever the imagery or emotion shifts! Combine 2-4 cinema-grade "atmosphere" + "glow" layers to craft film-still beauty:
+     * "小黄花 / 晴天" -> light_shafts (warm gold) + petals_3d (golden ivory) + city_bokeh (soft sunlit gold)
+     * "天青色等烟雨 / 炊烟袅袅" -> mist_mountains (celadon + ink) + silk_waves (ethereal celadon smoke) + rain_parallax (delicate mist) + water_shimmer
+     * "刮风 / 院子落叶 / 深秋垂柳" -> leaves_drift (amber/emerald) + silk_waves (breeze currents) + light_shafts
+     * "雨下整夜 我的爱溢出 / Set fire to the rain" -> STACK contrasting layers: rain_parallax (ice-blue) + ember_fire (molten amber) OR rain_parallax + bokeh_hearts (warm rose) + city_bokeh!
+     * "和我在成都的街头 / 熄灭的灯" -> lantern_glow (warm amber) + city_bokeh (rainy street lights) + leaves_drift + gentle rain_parallax
+     * "夜空中最亮的星 / 蓝鲸星海" -> meteor_shower (gold/ice) + silk_waves (deep azure aurora/nebula) + celestial_orb (soft halo)
+   - NEVER draw clunky flat cartoon polygons or bright opaque blocks! Every scene must feel like a serene Makoto Shinkai film still or Apple Music Sing stage.
+5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and museum-grade.
 
 EXAMPLE:
-{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与纸船微澜"}
-{"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"halo_ring","blend":"screen"}]}
+{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与微光涟漪"}
+{"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"particle_drift","blend":"screen","init":{"force_mode":"rain"}}]}
 {"op":"segment","segment":"intro","overrides":{"bg.speed":0.05},"transition":{"kind":"crossfade","beats":4}}
-{"op":"lyric_visual","from_line":0,"to_line":2,"title":"雨夜纸船","elements":[{"kind":"emitter","shape":"streak","motion":"fall","count":110,"size":18,"speed":2.2,"wind":-0.25,"color":"ice","opacity":0.58,"area":"full"},{"kind":"group","cx":740,"cy":710,"dy":"sin(time * 1.6) * 10","rotate":"sin(time * 1.1) * 0.06","children":[{"kind":"path","d":"M 660 720 L 740 650 L 820 720 L 790 755 L 690 755 Z","fill":"#DCE8F5","stroke":"white","stroke_w":2.2,"opacity":0.82},{"kind":"path","d":"M 740 650 L 740 720","stroke":"cyan","stroke_w":1.8,"opacity":0.65}]},{"kind":"emitter","shape":"ring","motion":"ripple","count":10,"size":42,"speed":0.8,"color":"cyan","opacity":0.45,"area":"bottom"}]}
-{"op":"lyric_visual","from_line":3,"to_line":5,"title":"心动浮心","elements":[{"kind":"glow","x":700,"y":460,"r":300,"color":"rose","opacity":0.30,"scale":"1.0 + beat_env * 0.22"},{"kind":"emitter","shape":"heart","motion":"rise","count":40,"size":26,"speed":0.7,"color":"rose","opacity":0.75,"area":"full"}]}
-{"op":"cue","anchor":{"line":0,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.65,"duration_beats":6}
+{"op":"lyric_visual","from_line":0,"to_line":2,"title":"烟雨微光","elements":[{"kind":"atmosphere","effect":"rain_parallax","color":"ice","secondary_color":"cyan","density":1.0,"speed":1.1,"wind":-0.22,"opacity":0.80,"area":"full"},{"kind":"atmosphere","effect":"city_bokeh","color":"amber","secondary_color":"cyan","density":0.65,"speed":0.4,"opacity":0.55,"area":"right"},{"kind":"atmosphere","effect":"water_shimmer","color":"cyan","density":0.8,"speed":0.7,"opacity":0.55,"area":"bottom"}]}
+{"op":"lyric_visual","from_line":3,"to_line":5,"title":"柔光心动","elements":[{"kind":"glow","x":720,"y":440,"r":340,"color":"rose","opacity":0.26,"scale":"1.0 + beat_env * 0.16"},{"kind":"atmosphere","effect":"bokeh_hearts","color":"rose","secondary_color":"gold","density":0.85,"speed":0.6,"opacity":0.80,"area":"full"},{"kind":"atmosphere","effect":"city_bokeh","color":"gold","secondary_color":"rose","density":0.55,"speed":0.35,"opacity":0.50,"area":"full"}]}
+{"op":"cue","anchor":{"line":0,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.55,"duration_beats":6}
 "##;
 
 /// 从歌词中抽取意象与情绪标签（供离线 LocalRuleDirector 与隐私脱敏模式使用）。

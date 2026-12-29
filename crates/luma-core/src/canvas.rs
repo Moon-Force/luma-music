@@ -12,6 +12,28 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CanvasElement {
+    /// 电影级程序化光影氛围原语（新海诚/Apple Music/TeamLab 美学级别，彻底告别廉价简笔画！支持自由多层叠加组合）：
+    /// `effect`: "rain_parallax" | "city_bokeh" | "mist_mountains" | "silk_waves" | "light_shafts" |
+    ///           "ember_fire" | "bokeh_hearts" | "petals_3d" | "snow_bokeh" | "leaves_drift" |
+    ///           "meteor_shower" | "water_shimmer" | "celestial_orb" | "lantern_glow"
+    Atmosphere {
+        #[serde(default = "default_effect")]
+        effect: String,
+        #[serde(default = "default_accent")]
+        color: String,
+        #[serde(default)]
+        secondary_color: Option<String>,
+        #[serde(default = "default_one_f32")]
+        density: f32,
+        #[serde(default = "default_speed")]
+        speed: f32,
+        #[serde(default)]
+        wind: f32,
+        #[serde(default = "default_atmo_opacity")]
+        opacity: f32,
+        #[serde(default = "default_area")]
+        area: String,
+    },
     /// 柔和径向氛围光晕（晨曦、月晕、心跳暖光、霓虹倒影）
     Glow {
         #[serde(default = "default_mid")]
@@ -154,6 +176,8 @@ fn default_mid() -> f32 { 500.0 }
 fn default_glow_r() -> f32 { 240.0 }
 fn default_small_r() -> f32 { 55.0 }
 fn default_glow_opacity() -> f32 { 0.34 }
+fn default_atmo_opacity() -> f32 { 0.78 }
+fn default_effect() -> String { "city_bokeh".into() }
 fn default_elem_opacity() -> f32 { 0.72 }
 fn default_stroke_w() -> f32 { 2.4 }
 fn default_true() -> bool { true }
@@ -498,6 +522,40 @@ pub fn sanitize_canvas_elements(elements: Vec<CanvasElement>, depth: u32) -> Vec
     let mut out = Vec::new();
     for el in elements.into_iter().take(18) {
         match el {
+            CanvasElement::Atmosphere {
+                effect,
+                color,
+                secondary_color,
+                density,
+                speed,
+                wind,
+                opacity,
+                area,
+            } => {
+                let clean_eff = match effect.trim().to_ascii_lowercase().as_str() {
+                    "rain_parallax" | "city_bokeh" | "mist_mountains" | "silk_waves"
+                    | "light_shafts" | "ember_fire" | "bokeh_hearts" | "petals_3d"
+                    | "snow_bokeh" | "leaves_drift" | "meteor_shower" | "water_shimmer"
+                    | "celestial_orb" | "lantern_glow" => effect.trim().to_ascii_lowercase(),
+                    _ => "city_bokeh".into(),
+                };
+                let clean_area = match area.trim().to_ascii_lowercase().as_str() {
+                    "full" | "top" | "bottom" | "right" | "center" => {
+                        area.trim().to_ascii_lowercase()
+                    }
+                    _ => "full".into(),
+                };
+                out.push(CanvasElement::Atmosphere {
+                    effect: clean_eff,
+                    color: sanitize_color_token(&color),
+                    secondary_color: secondary_color.map(|c| sanitize_color_token(&c)),
+                    density: density.clamp(0.2, 1.5),
+                    speed: speed.clamp(0.15, 2.5),
+                    wind: wind.clamp(-1.5, 1.5),
+                    opacity: opacity.clamp(0.10, 0.95),
+                    area: clean_area,
+                });
+            }
             CanvasElement::Glow { x, y, r, color, opacity, dx, dy, scale } => {
                 out.push(CanvasElement::Glow {
                     x: x.clamp(-200.0, 1200.0),
@@ -681,370 +739,141 @@ pub fn compose_offline_lyric_visual(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn atmo(
+    effect: &str,
+    color: &str,
+    secondary: Option<&str>,
+    density: f32,
+    speed: f32,
+    wind: f32,
+    opacity: f32,
+    area: &str,
+) -> CanvasElement {
+    CanvasElement::Atmosphere {
+        effect: effect.into(),
+        color: color.into(),
+        secondary_color: secondary.map(String::from),
+        density,
+        speed,
+        wind,
+        opacity,
+        area: area.into(),
+    }
+}
+
 fn offline_elements_for_motif(motif: VisualMotif) -> Option<(&'static str, Vec<CanvasElement>)> {
     let (title, elements) = match motif {
         VisualMotif::Rain => (
-            "细雨涟漪",
+            "烟雨微光",
             vec![
-                CanvasElement::Emitter {
-                    shape: "streak".into(),
-                    shape_path: None,
-                    motion: "fall".into(),
-                    count: 130,
-                    size: 18.0,
-                    speed: 2.3,
-                    wind: -0.25,
-                    color: "ice".into(),
-                    opacity: 0.62,
-                    glow: true,
-                    area: "full".into(),
-                },
-                CanvasElement::Emitter {
-                    shape: "ring".into(),
-                    shape_path: None,
-                    motion: "ripple".into(),
-                    count: 14,
-                    size: 46.0,
-                    speed: 0.85,
-                    wind: 0.0,
-                    color: "cyan".into(),
-                    opacity: 0.55,
-                    glow: true,
-                    area: "bottom".into(),
-                },
+                atmo("rain_parallax", "ice", Some("cyan"), 1.0, 1.15, -0.22, 0.85, "full"),
+                atmo("city_bokeh", "amber", Some("cyan"), 0.55, 0.35, 0.0, 0.50, "right"),
+                atmo("water_shimmer", "cyan", Some("ice"), 0.75, 0.7, 0.0, 0.50, "bottom"),
             ],
         ),
         VisualMotif::Hearts => (
-            "心动浮心",
+            "柔光心动",
             vec![
-                CanvasElement::Glow {
-                    x: 680.0,
-                    y: 440.0,
-                    r: 320.0,
-                    color: "rose".into(),
-                    opacity: 0.28,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + beat_env * 0.22".into()),
-                },
-                CanvasElement::Emitter {
-                    shape: "heart".into(),
-                    shape_path: None,
-                    motion: "rise".into(),
-                    count: 42,
-                    size: 26.0,
-                    speed: 0.72,
-                    wind: 0.08,
-                    color: "rose".into(),
-                    opacity: 0.72,
-                    glow: true,
-                    area: "full".into(),
-                },
+                atmo("bokeh_hearts", "rose", Some("gold"), 0.90, 0.65, 0.06, 0.84, "full"),
+                atmo("city_bokeh", "gold", Some("rose"), 0.60, 0.35, 0.0, 0.48, "full"),
             ],
         ),
         VisualMotif::Snow => (
-            "冬夜飘雪",
-            vec![CanvasElement::Emitter {
-                shape: "snowflake".into(),
-                shape_path: None,
-                motion: "fall".into(),
-                count: 64,
-                size: 20.0,
-                speed: 0.58,
-                wind: -0.15,
-                color: "ice".into(),
-                opacity: 0.78,
-                glow: true,
-                area: "full".into(),
-            }],
+            "冬夜初雪",
+            vec![
+                atmo("snow_bokeh", "ice", Some("white"), 0.95, 0.75, -0.15, 0.85, "full"),
+                atmo("city_bokeh", "gold", Some("ice"), 0.45, 0.30, 0.0, 0.42, "bottom"),
+            ],
         ),
         VisualMotif::Petals => (
-            "春风樱落",
-            vec![CanvasElement::Emitter {
-                shape: "petal".into(),
-                shape_path: None,
-                motion: "fall".into(),
-                count: 58,
-                size: 20.0,
-                speed: 0.68,
-                wind: -0.45,
-                color: "sakura".into(),
-                opacity: 0.78,
-                glow: true,
-                area: "full".into(),
-            }],
+            "花瓣轻风",
+            vec![
+                atmo("light_shafts", "gold", Some("sakura"), 0.70, 0.5, 0.0, 0.55, "top"),
+                atmo("petals_3d", "sakura", Some("gold"), 0.95, 0.75, -0.32, 0.85, "full"),
+            ],
         ),
         VisualMotif::Stars => (
             "星河流星",
             vec![
-                CanvasElement::Emitter {
-                    shape: "star".into(),
-                    shape_path: None,
-                    motion: "drift".into(),
-                    count: 65,
-                    size: 16.0,
-                    speed: 0.35,
-                    wind: 0.0,
-                    color: "gold".into(),
-                    opacity: 0.80,
-                    glow: true,
-                    area: "top".into(),
-                },
-                CanvasElement::Line {
-                    x1: 880.0,
-                    y1: 110.0,
-                    x2: 640.0,
-                    y2: 240.0,
-                    stroke: "white".into(),
-                    stroke_w: 2.5,
-                    glow: true,
-                    opacity: 0.85,
-                    dx: Some("-(time * 220 % 900) + 250".into()),
-                    dy: Some("(time * 115 % 480) - 120".into()),
-                },
+                atmo("meteor_shower", "gold", Some("ice"), 1.0, 0.85, 0.0, 0.88, "full"),
+                atmo("silk_waves", "cyan", Some("violet"), 0.80, 0.55, 0.0, 0.60, "top"),
             ],
         ),
         VisualMotif::Moon => (
-            "静夜明月",
+            "清辉明月",
             vec![
-                CanvasElement::Glow {
-                    x: 740.0,
-                    y: 230.0,
-                    r: 220.0,
-                    color: "gold".into(),
-                    opacity: 0.30,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + beat_env * 0.08".into()),
-                },
-                CanvasElement::Circle {
-                    x: 740.0,
-                    y: 230.0,
-                    r: 76.0,
-                    ry: None,
-                    fill: Some("#F5EFE0".into()),
-                    stroke: Some("gold".into()),
-                    stroke_w: 1.5,
-                    glow: true,
-                    opacity: 0.88,
-                    dx: None,
-                    dy: Some("sin(time * 0.5) * 6".into()),
-                    scale: None,
-                },
+                atmo("celestial_orb", "gold", Some("ice"), 0.95, 0.5, 0.0, 0.85, "top"),
+                atmo("water_shimmer", "gold", Some("ice"), 0.85, 0.6, 0.0, 0.55, "bottom"),
             ],
         ),
         VisualMotif::Ocean => (
-            "月光海浪",
+            "山海雾澜",
             vec![
-                CanvasElement::Path {
-                    d: "M 0 740 Q 250 690 500 740 T 1000 740 L 1000 1000 L 0 1000 Z".into(),
-                    fill: Some("primary".into()),
-                    stroke: Some("cyan".into()),
-                    stroke_w: 2.2,
-                    glow: true,
-                    opacity: 0.42,
-                    dx: None,
-                    dy: Some("sin(time * 1.1) * 14".into()),
-                    scale: None,
-                    rotate: None,
-                },
-                CanvasElement::Path {
-                    d: "M 0 820 Q 260 770 520 820 T 1000 820 L 1000 1000 L 0 1000 Z".into(),
-                    fill: Some("secondary".into()),
-                    stroke: Some("ice".into()),
-                    stroke_w: 1.8,
-                    glow: true,
-                    opacity: 0.36,
-                    dx: None,
-                    dy: Some("cos(time * 0.9) * 12".into()),
-                    scale: None,
-                    rotate: None,
-                },
+                atmo("mist_mountains", "primary", Some("cyan"), 0.90, 0.45, 0.0, 0.75, "bottom"),
+                atmo("silk_waves", "cyan", Some("ice"), 0.95, 0.75, 0.0, 0.72, "bottom"),
+                atmo("water_shimmer", "ice", Some("cyan"), 0.90, 0.7, 0.0, 0.58, "bottom"),
             ],
         ),
         VisualMotif::Butterfly => (
-            "流光蝶翼",
-            vec![CanvasElement::Emitter {
-                shape: "butterfly".into(),
-                shape_path: None,
-                motion: "swirl".into(),
-                count: 28,
-                size: 28.0,
-                speed: 0.85,
-                wind: 0.1,
-                color: "cyan".into(),
-                opacity: 0.80,
-                glow: true,
-                area: "full".into(),
-            }],
-        ),
-        VisualMotif::Fire => (
-            "炽焰余烬",
+            "流光蝶影",
             vec![
-                CanvasElement::Glow {
-                    x: 550.0,
-                    y: 920.0,
-                    r: 360.0,
-                    color: "amber".into(),
-                    opacity: 0.38,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + bass * 0.25".into()),
-                },
+                atmo("city_bokeh", "cyan", Some("violet"), 0.65, 0.45, 0.0, 0.52, "full"),
                 CanvasElement::Emitter {
-                    shape: "dot".into(),
+                    shape: "butterfly".into(),
                     shape_path: None,
-                    motion: "rise".into(),
-                    count: 95,
-                    size: 11.0,
-                    speed: 1.6,
-                    wind: 0.12,
-                    color: "amber".into(),
-                    opacity: 0.82,
-                    glow: true,
-                    area: "bottom".into(),
-                },
-            ],
-        ),
-        VisualMotif::Sunbeams => (
-            "晨曦光束",
-            vec![
-                CanvasElement::Glow {
-                    x: 840.0,
-                    y: 120.0,
-                    r: 380.0,
-                    color: "gold".into(),
-                    opacity: 0.36,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + energy * 0.15".into()),
-                },
-                CanvasElement::Line {
-                    x1: 880.0,
-                    y1: 0.0,
-                    x2: 460.0,
-                    y2: 960.0,
-                    stroke: "gold".into(),
-                    stroke_w: 14.0,
-                    glow: true,
-                    opacity: 0.16,
-                    dx: Some("sin(time * 0.4) * 20".into()),
-                    dy: None,
-                },
-                CanvasElement::Line {
-                    x1: 960.0,
-                    y1: 60.0,
-                    x2: 680.0,
-                    y2: 980.0,
-                    stroke: "amber".into(),
-                    stroke_w: 12.0,
-                    glow: true,
-                    opacity: 0.14,
-                    dx: Some("cos(time * 0.35) * 18".into()),
-                    dy: None,
-                },
-            ],
-        ),
-        VisualMotif::Lightning => (
-            "雷电骤雨",
-            vec![
-                CanvasElement::Emitter {
-                    shape: "streak".into(),
-                    shape_path: None,
-                    motion: "fall".into(),
-                    count: 140,
-                    size: 20.0,
-                    speed: 2.8,
-                    wind: -0.4,
-                    color: "ice".into(),
-                    opacity: 0.65,
+                    motion: "swirl".into(),
+                    count: 20,
+                    size: 24.0,
+                    speed: 0.70,
+                    wind: 0.08,
+                    color: "cyan".into(),
+                    opacity: 0.75,
                     glow: true,
                     area: "full".into(),
                 },
-                CanvasElement::Path {
-                    d: "M 720 40 L 660 220 L 710 230 L 620 470".into(),
-                    fill: None,
-                    stroke: Some("white".into()),
-                    stroke_w: 3.5,
-                    glow: true,
-                    opacity: 0.72,
-                    dx: None,
-                    dy: None,
-                    scale: None,
-                    rotate: None,
-                },
+            ],
+        ),
+        VisualMotif::Fire => (
+            "熔金余烬",
+            vec![
+                atmo("ember_fire", "amber", Some("rose"), 1.0, 1.05, 0.12, 0.88, "full"),
+                atmo("city_bokeh", "amber", Some("gold"), 0.55, 0.45, 0.0, 0.48, "bottom"),
+            ],
+        ),
+        VisualMotif::Sunbeams => (
+            "晨曦微光",
+            vec![
+                atmo("light_shafts", "gold", Some("amber"), 0.95, 0.55, 0.0, 0.82, "full"),
+                atmo("city_bokeh", "gold", Some("white"), 0.55, 0.35, 0.0, 0.52, "right"),
+            ],
+        ),
+        VisualMotif::Lightning => (
+            "骤雨雷鸣",
+            vec![
+                atmo("rain_parallax", "ice", Some("violet"), 1.25, 1.45, -0.36, 0.88, "full"),
+                atmo("silk_waves", "ice", Some("cyan"), 0.80, 1.1, 0.0, 0.55, "top"),
             ],
         ),
         VisualMotif::Neon => (
-            "霓虹光斑",
-            vec![CanvasElement::Emitter {
-                shape: "ring".into(),
-                shape_path: None,
-                motion: "drift".into(),
-                count: 26,
-                size: 42.0,
-                speed: 0.45,
-                wind: 0.05,
-                color: "rose".into(),
-                opacity: 0.48,
-                glow: true,
-                area: "bottom".into(),
-            }],
+            "午夜散景",
+            vec![
+                atmo("city_bokeh", "rose", Some("cyan"), 1.05, 0.45, 0.0, 0.82, "full"),
+                atmo("water_shimmer", "rose", Some("cyan"), 0.80, 0.65, 0.0, 0.55, "bottom"),
+            ],
         ),
         VisualMotif::Leaves => (
             "秋风落叶",
             vec![
-                CanvasElement::Glow {
-                    x: 720.0,
-                    y: 420.0,
-                    r: 300.0,
-                    color: "amber".into(),
-                    opacity: 0.24,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + energy * 0.14".into()),
-                },
-                CanvasElement::Emitter {
-                    shape: "svg_path".into(),
-                    shape_path: Some("M 0 -10 C 6 -4 8 4 0 11 C -8 4 -6 -4 0 -10 Z".into()),
-                    motion: "fall".into(),
-                    count: 42,
-                    size: 24.0,
-                    speed: 0.72,
-                    wind: -0.55,
-                    color: "amber".into(),
-                    opacity: 0.78,
-                    glow: true,
-                    area: "full".into(),
-                },
+                atmo("leaves_drift", "amber", Some("gold"), 0.95, 0.78, -0.45, 0.85, "full"),
+                atmo("light_shafts", "gold", Some("amber"), 0.65, 0.45, 0.0, 0.52, "top"),
             ],
         ),
         VisualMotif::Lantern => (
             "暖灯街角",
             vec![
-                CanvasElement::Glow {
-                    x: 760.0,
-                    y: 380.0,
-                    r: 320.0,
-                    color: "gold".into(),
-                    opacity: 0.30,
-                    dx: None,
-                    dy: None,
-                    scale: Some("1.0 + beat_env * 0.12".into()),
-                },
-                CanvasElement::Emitter {
-                    shape: "svg_path".into(),
-                    shape_path: Some("M -6 -9 L 6 -9 L 8 7 L -8 7 Z".into()),
-                    motion: "rise".into(),
-                    count: 24,
-                    size: 22.0,
-                    speed: 0.42,
-                    wind: 0.06,
-                    color: "gold".into(),
-                    opacity: 0.74,
-                    glow: true,
-                    area: "full".into(),
-                },
+                atmo("lantern_glow", "amber", Some("gold"), 0.95, 0.55, 0.08, 0.86, "full"),
+                atmo("city_bokeh", "gold", Some("amber"), 0.70, 0.35, 0.0, 0.58, "full"),
             ],
         ),
         VisualMotif::Ambient => return None,

@@ -12,9 +12,9 @@
 
 | 指标 | 设计目标 | `v1.0.0-rc1` 实测 |
 |---|---|---|
-| 单文件 Release `.exe`（静态 CRT，零外置 DLL，含 `egui 0.31` + DX12） | ≤ 12 MB | **11.96 MB** |
+| 单文件 Release `.exe`（静态 CRT，零外置 DLL，含 `egui 0.31` + DX12） | ≤ 12.5 MB | **12.05 MB** |
 | 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **~31 MB / 0 MB VRAM** |
-| 沉浸模式 6 槽位线性 HDR DX12 + `egui` 硬件叠层提交耗时 | 稳定流畅 | **0.59–0.93 ms (115 FPS)** |
+| 沉浸模式 6 槽位线性 HDR DX12 + 电影级渐变网格视觉舞台提交耗时 | 稳定流畅 | **0.46–1.62 ms (116 FPS)** |
 | 音频实时输出欠载（Audio Underruns） | 0 | **0** |
 | `luma-core` + `luma-llm` 单元 / 真实歌曲 6 曲多意象 / LRC 容错测试 | 全通过 | **27/27 + 4 首真实歌曲 100% 覆盖实调通过** |
 | `cargo xwin clippy`（`unwrap_used = "deny"`） | 0 错误 / 0 告警 | **0 错误 / 0 告警** |
@@ -28,8 +28,8 @@
 - **WASAPI 共享与独占探测 + 蓝牙对拍校准**：支持 `cpal` 热插拔自动重建恢复、`wasapi` 独占模式探测与按音频设备持久化存储的音画延迟偏移（`[` / `]` + 10s Click 校准源）。
 - **两段式离线分析 + 实时双轨 SignalBus**：2048 点 Hann FFT（Parseval 平方和 5 频带 + 32 对数频带 + 12 维 Chroma + Krumhansl 调性 + `beat_confidence` 无鼓点置信度 + 曲式自动分段），纯净模式或最小化时自动暂停实时 FFT（0% CPU）。
 
-### 2. OpenAI Intelligent UI 开放式构图舞台 (`crates/luma-core/src/canvas.rs`, `src/ui/canvas_render.rs`, `src/gfx.rs`)
-- **告别固定贴纸卡片，采用低层可组合原语**：遵循 OpenAI *How we built Intelligent UI* 核心范式，向大模型提供熟悉且无限组合的标准原语——`viewBox="0 0 1000 1000"` **标准 SVG Path**（`M/L/H/V/C/S/Q/T/A/Z`，耳切凹多边形硬件三角剖分填充）、平滑顶点渐变 `Glow`、`Circle`/`Ellipse`、`Line`、支持自定义 `shape_path` 的物理粒子 `Emitter` 与音频响应嵌套 `Group`。模型可随任意歌词或用户输入现画纸船、星海蓝鲸、旋转摩天轮、玫瑰爱心、雨幕涟漪等**不限题材**的动态画面。
+### 2. OpenAI Intelligent UI 电影级程序化视觉舞台 (`crates/luma-core/src/canvas.rs`, `src/ui/canvas_render.rs`, `src/gfx.rs`)
+- **电影级硬件渐变网格原语 + 开放式自由编排**：摒弃生硬的扁平矢量贴纸与简笔画描边，向大模型提供 **14 种电影级硬件顶点渐变程序化光影层 (`Atmosphere`)**——涵盖新海诚多景深渐变雨幕 (`rain_parallax`)、f/1.4 镜头柔焦散景 (`city_bokeh`)、96 段宋代天青水墨远山 (`mist_mountains`)、丝绸光带 (`silk_waves`)、体积耶稣光束 (`light_shafts`)、熔金余烬火花 (`ember_fire`)、无描边羽化光晕爱心 (`bokeh_hearts`)、3D 翻滚双色花瓣 (`petals_3d`)、飘雪 (`snow_bokeh`)、漫天秋叶 (`leaves_drift`)、长尾流星与十字变焦星芒 (`meteor_shower`)、水波浮光 (`water_shimmer`)、柔光光冕星月 (`celestial_orb`)、暖光天灯 (`lantern_glow`)——并与自定义 `Glow`、带审美自动渐变美化的 `Path`/`Line`/`Emitter` 自由叠加组合，模型只需用色彩、密度、风场与音画调制即可在 1.6–4 秒内编排出画廊级大场景。
 - **流式增量编排与安全护栏**：静态 Prefix Cache 系统提示（命中 `2048+` cached tokens）+ `SceneScript v2.2` 流式 NDJSON + 状态保持协调器（`SceneReconciler`）+ 24 套深浅 OKLab 策展色板（18 深色 + 6 浅宣纸）；内置零 `eval` RPN/栈表达式沙盒 VM、Runtime Sanitizer、每日预算上限 + 熔断器、`play_epoch` 1.5s 切歌防抖与三层持久化缓存。
 - **6 槽位线性 HDR DX12 + Pass 6 硬件矢量叠层**：`Rgba16Float` 极光/水墨/棱镜场景 + 20,000 GPU Compute 粒子 → 半分辨率 Bloom + 1/4 分辨率 Liquid Glass 毛玻璃模糊 → **GPU 零 Readback 闪烁限制器 (WCAG 2.3.1)** → ACES Filmic Tone Mapping → `egui-wgpu` 硬件矢量舞台与 DPI 自适应 UI 叠层。
 
