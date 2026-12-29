@@ -2,6 +2,7 @@
 //! 流式 NDJSON 协调器（State-Preserving Reconciler）与 Seek 无状态时间轴求值。
 
 use crate::analyzer::TrackAnalysis;
+use crate::canvas::{sanitize_canvas_elements, CanvasElement, LyricVisualScene};
 use crate::dsp::SignalSnapshot;
 use crate::lyrics::LyricsDoc;
 use crate::motif::VisualMotif;
@@ -149,6 +150,9 @@ pub struct SceneScript {
     pub timeline: Vec<TimelineSegment>,
     #[serde(default)]
     pub cues: Vec<SceneCue>,
+    /// OpenAI Intelligent UI 开放式逐句/整曲可组合矢量艺术场景（SVG Path + 自定义发射器 + 响应式群组）
+    #[serde(default)]
+    pub lyric_visuals: Vec<LyricVisualScene>,
 }
 
 /// 专辑级视觉统一主题（缓存于 albums/<album_key>.json）。
@@ -203,6 +207,17 @@ pub enum StreamOp {
         strength: f32,
         #[serde(default = "default_dur_beats")]
         duration_beats: u32,
+    },
+    /// 开放式可组合视觉构图指令：LLM 用标准 SVG Path / 几何 / 自定义发射器 / 群组为任意歌词现场作画！
+    LyricVisual {
+        #[serde(default)]
+        from_line: usize,
+        #[serde(default)]
+        to_line: Option<usize>,
+        #[serde(default)]
+        title: String,
+        #[serde(default)]
+        elements: Vec<CanvasElement>,
     },
 }
 
@@ -641,6 +656,44 @@ impl SceneReconciler {
                 self.report.accepted_ops += 1;
                 true
             }
+            StreamOp::LyricVisual {
+                from_line,
+                to_line,
+                title,
+                elements,
+            } => {
+                let clean_elems = sanitize_canvas_elements(elements, 0);
+                if clean_elems.is_empty() {
+                    self.report.dropped_ops += 1;
+                    self.report.notes.push("丢弃空的 lyric_visual 构图".into());
+                    return false;
+                }
+                let end_line = to_line.unwrap_or(from_line + 1).max(from_line);
+                let clean_title: String = title.trim().chars().take(18).collect();
+                let vis = LyricVisualScene {
+                    from_line,
+                    to_line: end_line,
+                    title: if clean_title.is_empty() {
+                        "AI 现场绘景".into()
+                    } else {
+                        clean_title
+                    },
+                    elements: clean_elems,
+                    from_llm: true,
+                };
+                if let Some(pos) = self
+                    .scene
+                    .lyric_visuals
+                    .iter()
+                    .position(|v| v.from_line == vis.from_line && v.to_line == vis.to_line)
+                {
+                    self.scene.lyric_visuals[pos] = vis;
+                } else {
+                    self.scene.lyric_visuals.push(vis);
+                }
+                self.report.accepted_ops += 1;
+                true
+            }
         }
     }
 
@@ -800,6 +853,7 @@ mod tests {
             }],
             timeline: vec![],
             cues: vec![],
+            lyric_visuals: vec![],
         }
     }
 

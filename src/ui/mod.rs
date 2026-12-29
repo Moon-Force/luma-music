@@ -5,7 +5,9 @@
 //! - 纯音乐无歌词自动优雅居中展示大封面与流光舞台
 //! - 真实 GPU Liquid Glass 毛玻璃浮层：AI 导演灵感面板 (`✦`)、队列抽屉 (`☰`)、设置与形态面板 (`⋯`)
 
+pub mod canvas_render;
 pub mod cpu_raster;
+pub mod egui_ui;
 
 use crate::cover::CoverArt;
 use cpu_raster::{DisplayList, DrawCmd, TextAlign, VectorIcon};

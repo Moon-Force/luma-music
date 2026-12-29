@@ -79,6 +79,12 @@ pub struct StageRenderParams {
     pub motif_pulse: f32,
 }
 
+pub struct EguiRenderFrame<'a> {
+    pub clipped_primitives: &'a [egui::ClippedPrimitive],
+    pub textures_delta: &'a egui::TexturesDelta,
+    pub screen_descriptor: egui_wgpu::ScreenDescriptor,
+}
+
 pub struct GfxStage {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -90,6 +96,7 @@ pub struct GfxStage {
     _particle_buf: wgpu::Buffer,
     flicker_buf: wgpu::Buffer,
     sampler: wgpu::Sampler,
+    egui_renderer: egui_wgpu::Renderer,
 
     scene_pipeline: wgpu::RenderPipeline,
     particle_compute_pipeline: wgpu::ComputePipeline,
@@ -694,6 +701,8 @@ impl GfxStage {
                 bg_scale,
             );
 
+        let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1, false);
+
         Ok(Self {
             surface,
             device,
@@ -705,6 +714,7 @@ impl GfxStage {
             _particle_buf: particle_buf,
             flicker_buf,
             sampler,
+            egui_renderer,
             scene_pipeline,
             particle_compute_pipeline,
             particle_render_pipeline,
@@ -928,36 +938,6 @@ impl GfxStage {
         self.present_bg = present_bg;
     }
 
-    /// 仅在 UI/歌词脏帧时上传 Slot 5 RGBA8 图层，避免每帧无谓带宽消耗。
-    pub fn upload_ui_rgba(&self, width: u32, height: u32, rgba: &[u8]) {
-        if width != self.config.width || height != self.config.height {
-            return;
-        }
-        let expected = (width as usize) * (height as usize) * 4;
-        if rgba.len() < expected {
-            return;
-        }
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.ui_tex,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &rgba[..expected],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: Some(height),
-            },
-            wgpu::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-        );
-    }
-
     pub fn render(
         &mut self,
         time: f32,
@@ -965,6 +945,7 @@ impl GfxStage {
         sig: &SignalSnapshot,
         palette: &CuratedPalette,
         params: &StageRenderParams,
+        egui_frame: Option<EguiRenderFrame<'_>>,
     ) -> Result<(), wgpu::SurfaceError> {
         // 若资源治理器档位变更导致背景缩放比例变化，动态重建离屏缓冲
         if (params.tier.bg_scale() - self.bg_scale).abs() > 0.01 {
@@ -1171,8 +1152,52 @@ impl GfxStage {
             rpass.draw(0..3, 0..1);
         }
 
-        self.queue.submit(std::iter::once(encoder.finish()));
+        // Pass 6 (OpenAI Intelligent UI 矢量舞台 + DPI 自适应 egui UI 硬件叠层)
+        let mut extra_cmds = Vec::new();
+        let mut to_free = Vec::new();
+        if let Some(ef) = egui_frame {
+            for (id, delta) in &ef.textures_delta.set {
+                self.egui_renderer
+                    .update_texture(&self.device, &self.queue, *id, delta);
+            }
+            extra_cmds = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                ef.clipped_primitives,
+                &ef.screen_descriptor,
+            );
+            {
+                let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("egui-intelligent-ui-pass"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &swap_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Load,
+                            store: wgpu::StoreOp::Store,
+                        },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                });
+                let mut rpass = rpass.forget_lifetime();
+                self.egui_renderer.render(
+                    &mut rpass,
+                    ef.clipped_primitives,
+                    &ef.screen_descriptor,
+                );
+            }
+            to_free.extend_from_slice(&ef.textures_delta.free);
+        }
+
+        self.queue
+            .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
         output.present();
+        for id in &to_free {
+            self.egui_renderer.free_texture(id);
+        }
         Ok(())
     }
 
@@ -1187,8 +1212,12 @@ impl GfxStage {
         drop(self);
     }
 
-    /// 诊断/视觉自检截图：将当前已合成的完整 HDR + Liquid Glass + DisplayList 舞台导出为 PNG（绝不在常规帧调用）。
-    pub fn capture_png(&self, path: &Path) -> Result<(), String> {
+    /// 诊断/视觉自检截图：将当前已合成的完整 HDR + Liquid Glass + OpenAI Intelligent UI 舞台导出为 PNG（绝不在常规帧调用）。
+    pub fn capture_png(
+        &mut self,
+        path: &Path,
+        egui_overlay: Option<(&[egui::ClippedPrimitive], &egui_wgpu::ScreenDescriptor)>,
+    ) -> Result<(), String> {
         let w = self.config.width.max(1);
         let h = self.config.height.max(1);
         let cap_tex = self.device.create_texture(&wgpu::TextureDescriptor {
@@ -1241,6 +1270,32 @@ impl GfxStage {
             rpass.set_bind_group(0, &self.present_bg, &[]);
             rpass.draw(0..3, 0..1);
         }
+        let mut extra_cmds = Vec::new();
+        if let Some((prims, screen_desc)) = egui_overlay {
+            extra_cmds = self.egui_renderer.update_buffers(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                prims,
+                screen_desc,
+            );
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("luma-screenshot-egui"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &cap_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            let mut rpass = rpass.forget_lifetime();
+            self.egui_renderer.render(&mut rpass, prims, screen_desc);
+        }
         encoder.copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo {
                 texture: &cap_tex,
@@ -1262,7 +1317,8 @@ impl GfxStage {
                 depth_or_array_layers: 1,
             },
         );
-        self.queue.submit(std::iter::once(encoder.finish()));
+        self.queue
+            .submit(extra_cmds.into_iter().chain(std::iter::once(encoder.finish())));
 
         let slice = readback.slice(..);
         let (tx, rx) = std::sync::mpsc::channel();

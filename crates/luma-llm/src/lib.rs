@@ -69,7 +69,7 @@ where
         "stream": true,
         "stream_options": { "include_usage": true },
         "temperature": 0.65,
-        "max_tokens": 1100,
+        "max_tokens": 2400,
         "messages": [
             { "role": "system", "content": STATIC_SYSTEM_PROMPT },
             { "role": "user", "content": user_prompt }

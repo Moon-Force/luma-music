@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// 100% 静态系统前缀（严禁混入动态曲目/时间字段，确保稳定命中云端 Prefix Cache）。
-pub const STATIC_SYSTEM_PROMPT: &str = r#"You are Luma EFX Director — a minimalist gallery lighting & stage choreographer for a local music player.
+pub const STATIC_SYSTEM_PROMPT: &str = r##"You are Luma EFX Director — a minimalist gallery lighting & stage choreographer for a local music player.
 Design restrained, cinema/exhibition-grade visual direction (never tacky rainbow strobe) for each song.
 
 OUTPUT FORMAT (CRITICAL):
@@ -29,21 +29,19 @@ OUTPUT FORMAT (CRITICAL):
   Line 1: {"op":"theme","version":2,"surface_mode":"dark"|"light","stage_layout":"...","mood":["..."],"palette":{"id":"...","lightness_shift":0.0,"temperature_shift":0.0,"accent_chroma_scale":1.0},"rationale":"brief <=18 Chinese chars"}
   Line 2: {"op":"layers","base_layers":[{"id":"bg","type":"...","params":{...}},{"id":"main","type":"...","blend":"screen","init":{...},"params":{...}}]}
   Lines 3..N: {"op":"segment","segment":"<segment_id>","overrides":{"<layer_id>.<param>":<num_or_expr>},"transition":{"kind":"crossfade"|"beat_cut","beats":4}}
-  Lines N+1..M: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"echo_word"|"motif"|"burst"|"ripple","motif":"<if action=motif>","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.85,"duration_beats":8}
+  Lines N+1..M: {"op":"lyric_visual","from_line":<start_idx>,"to_line":<end_idx>,"title":"<=10字中文画面名","elements":[ ...composable primitives... ]}
+  Lines M+1..K: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"echo_word"|"burst"|"ripple","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.7,"duration_beats":6}
 
-LYRIC-DRIVEN VISUAL MOTIFS (use action="motif" whenever a lyric evokes vivid imagery!):
-- rain (falling rain streaks + puddle ripples: 雨/泪/rain)
-- hearts (luminous floating bokeh hearts: 爱/心/恋/吻/love/heart)
-- snow (drifting 6-petal crystal snowflakes: 雪/冰/冬/snow)
-- petals (fluttering sakura/rose petals: 花/樱/瓣/petal/sakura)
-- stars (twinkling 4-point stars + shooting meteors: 星/银河/流星/star/galaxy)
-- fire (rising glowing embers + heat shimmer: 火/焰/燃/fire/flame)
-- ocean (layered silk moonlit waves: 海/浪/潮/ocean/wave)
-- moon (cinematic glowing moon + clouds: 月/明月/moon)
-- lightning (dramatic thunderbolt arc + wind rain: 雷/电/风暴/lightning/storm)
-- sunbeams (volumetric Tyndall dawn rays: 阳光/晨曦/黎明/sun/dawn)
-- butterfly (fluttering twin-wing luminous butterflies: 蝶/翅膀/羽/butterfly/wing)
-- neon (dreamy cinematic city bokeh lights: 霓虹/街灯/城市/neon/city)
+OPEN-ENDED COMPOSABLE VISUAL PRIMITIVES (Intelligent UI — draw ANYTHING the lyrics imagine on a 0..1000 x 0..1000 viewBox! Do NOT limit yourself to preset stickers!):
+- {"kind":"glow","x":700,"y":360,"r":260,"color":"rose|gold|cyan|ice|sakura|amber|violet|accent|#RRGGBB","opacity":0.32,"scale":"1.0 + beat_env * 0.18"}
+- {"kind":"circle","x":720,"y":240,"r":72,"ry":null,"fill":"#F5EFE0","stroke":"gold","stroke_w":2.0,"glow":true,"opacity":0.85,"dy":"sin(time * 0.6) * 8"}
+- {"kind":"line","x1":850,"y1":80,"x2":600,"y2":220,"stroke":"white","stroke_w":2.5,"glow":true,"opacity":0.8,"dx":"sin(time * 0.9) * 90"}
+- {"kind":"path","d":"<standard SVG path M/L/C/Q/Z in 0..1000>","fill":"...","stroke":"...","stroke_w":2.4,"glow":true,"opacity":0.75,"dx":"...","dy":"sin(time * 1.4) * 14","rotate":"sin(time) * 0.06"}
+  -> Draw ANY poetic silhouette or object: paper boat, whale in clouds, Ferris wheel, umbrella, rose, vintage tram, crescent moon, mountain range, piano keys, pocket watch, coffee steam, lighthouse, lantern, wing!
+- {"kind":"emitter","shape":"dot|streak|ring|star|heart|snowflake|petal|butterfly|svg_path","shape_path":"<optional custom SVG path centered at 0,0 in -12..12>","motion":"fall|rise|drift|swirl|orbit|ripple","count":45,"size":22,"speed":1.0,"wind":-0.2,"color":"...","opacity":0.75,"glow":true,"area":"full|top|bottom|right|center"}
+  -> For custom flying/falling objects (paper planes, musical notes, maple leaves, bubbles, fireflies, lanterns), set shape="svg_path" and invent shape_path!
+- {"kind":"group","cx":720,"cy":560,"dy":"sin(time * 1.3) * 12","rotate":"sin(time * 0.9) * 0.05","children":[ ... ]}
+  -> Combine multiple paths + glows into one animated poetic subject! Place main hero artwork in x=520..920 or scenic background x=0..1000 so left album cover (x=120..360) stays clean.
 
 CURATED PALETTE IDs (24 palettes — pick ONE exact id):
 - Dark gallery (surface_mode="dark"):
@@ -67,18 +65,17 @@ RULES:
 1. NEVER output timestamps in ms. Reference ONLY segment IDs and lyric line numbers provided in input.
 2. If beat_confidence < 0.40 (classical/rubato/ambient), NEVER use transition.kind="beat_cut"; use crossfade.
 3. For action="echo_word", text MUST appear verbatim in that lyric line.
-4. Actively emit action="motif" cues on lyrics that evoke concrete imagery (rain, love/hearts, snow, petals, stars, fire, ocean, moon, sunbeams, butterfly, neon) so the stage visibly paints the story of the lyrics!
-5. Emit 2-4 segments and 4-10 expressive cues. Keep output crisp and gallery-grade.
+4. Emit 2-5 rich "lyric_visual" ops covering the lyrics (or from_line=0, to_line=999 for instrumental / custom mood prompts!). Compose expressive, gallery-grade SVG paths, glowing groups, and custom-shape particle emitters that directly illustrate the actual imagery of those lyrics (paper boat, rain ripples, floating hearts, whale, Ferris wheel, lantern, clock, cherry tree, city skyline, etc.)!
+5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and gallery-grade.
 
 EXAMPLE:
-{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与微弱街灯"}
-{"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"particle_drift","blend":"screen","init":{"force_mode":"rain"},"params":{"size":"1.2 + beat_env * 1.4"}}]}
+{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与纸船微澜"}
+{"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"halo_ring","blend":"screen"}]}
 {"op":"segment","segment":"intro","overrides":{"bg.speed":0.05},"transition":{"kind":"crossfade","beats":4}}
-{"op":"segment","segment":"chorus#1","overrides":{"main.swirl":"0.8 + bass * 1.6"},"transition":{"kind":"beat_cut","beats":1}}
-{"op":"cue","anchor":{"line":2,"word":"雨","beat_offset":0},"action":"motif","motif":"rain","strength":0.9,"duration_beats":12}
-{"op":"cue","anchor":{"line":5,"word":"爱","beat_offset":0},"action":"motif","motif":"hearts","strength":0.88,"duration_beats":12}
-{"op":"cue","anchor":{"line":2,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.65,"duration_beats":6}
-"#;
+{"op":"lyric_visual","from_line":0,"to_line":2,"title":"雨夜纸船","elements":[{"kind":"emitter","shape":"streak","motion":"fall","count":110,"size":18,"speed":2.2,"wind":-0.25,"color":"ice","opacity":0.58,"area":"full"},{"kind":"group","cx":740,"cy":710,"dy":"sin(time * 1.6) * 10","rotate":"sin(time * 1.1) * 0.06","children":[{"kind":"path","d":"M 660 720 L 740 650 L 820 720 L 790 755 L 690 755 Z","fill":"#DCE8F5","stroke":"white","stroke_w":2.2,"opacity":0.82},{"kind":"path","d":"M 740 650 L 740 720","stroke":"cyan","stroke_w":1.8,"opacity":0.65}]},{"kind":"emitter","shape":"ring","motion":"ripple","count":10,"size":42,"speed":0.8,"color":"cyan","opacity":0.45,"area":"bottom"}]}
+{"op":"lyric_visual","from_line":3,"to_line":5,"title":"心动浮心","elements":[{"kind":"glow","x":700,"y":460,"r":300,"color":"rose","opacity":0.30,"scale":"1.0 + beat_env * 0.22"},{"kind":"emitter","shape":"heart","motion":"rise","count":40,"size":26,"speed":0.7,"color":"rose","opacity":0.75,"area":"full"}]}
+{"op":"cue","anchor":{"line":0,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.65,"duration_beats":6}
+"##;
 
 /// 从歌词中抽取意象与情绪标签（供离线 LocalRuleDirector 与隐私脱敏模式使用）。
 pub fn extract_lyric_imagery_tags(lyrics: &LyricsDoc) -> (Vec<&'static str>, Vec<(usize, String)>) {
@@ -340,6 +337,7 @@ pub fn generate_local_rule_scene(
         base_layers,
         timeline,
         cues,
+        lyric_visuals: Vec::new(),
     }
 }
 
@@ -385,7 +383,7 @@ pub fn build_dynamic_user_prompt(
         PrivacyMode::Full => {
             let clean = lyrics.clean_lines_for_llm();
             if clean.is_empty() {
-                out.push_str("Lyrics: none (instrumental — anchor cues with line: null)\n");
+                out.push_str("Lyrics: none (instrumental — anchor cues with line: null; emit 1 rich lyric_visual op with from_line:0, to_line:999 illustrating the track mood or USER INSPIRATION!)\n");
             } else {
                 out.push_str("Lyrics:\n");
                 for (idx, ms, text) in clean.into_iter().take(70) {
@@ -544,6 +542,7 @@ impl SceneScriptLite {
             ],
             timeline,
             cues: vec![],
+            lyric_visuals: vec![],
         }
     }
 }

@@ -12,11 +12,11 @@
 
 | 指标 | 设计目标 | `v1.0.0-rc1` 实测 |
 |---|---|---|
-| 单文件 Release `.exe`（静态 CRT，零外置 DLL） | ≤ 12 MB | **10.58 MB** |
-| 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **30.4–31.8 MB / 0 MB VRAM** |
-| 沉浸模式 6 槽位线性 HDR DX12 GPU 提交耗时 | 稳定流畅 | **0.44–1.40 ms** |
+| 单文件 Release `.exe`（静态 CRT，零外置 DLL，含 `egui 0.31` + DX12） | ≤ 12 MB | **11.96 MB** |
+| 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **~31 MB / 0 MB VRAM** |
+| 沉浸模式 6 槽位线性 HDR DX12 + `egui` 硬件叠层提交耗时 | 稳定流畅 | **0.59–0.93 ms (115 FPS)** |
 | 音频实时输出欠载（Audio Underruns） | 0 | **0** |
-| `luma-core` + `luma-llm` 单元 / 黄金脏数据 / 红队安全测试 | 全通过 | **22/22 + 实调 `deepseek-flash` 流式通过** |
+| `luma-core` + `luma-llm` 单元 / SVG 安全解析 / 红队测试 | 全通过 | **25/25 + 实调 `deepseek-flash` 开放式 SVG 流式通过** |
 | `cargo xwin clippy`（`unwrap_used = "deny"`） | 0 错误 / 0 告警 | **0 错误 / 0 告警** |
 
 ---
@@ -28,15 +28,14 @@
 - **WASAPI 共享与独占探测 + 蓝牙对拍校准**：支持 `cpal` 热插拔自动重建恢复、`wasapi` 独占模式探测与按音频设备持久化存储的音画延迟偏移（`[` / `]` + 10s Click 校准源）。
 - **两段式离线分析 + 实时双轨 SignalBus**：2048 点 Hann FFT（Parseval 平方和 5 频带 + 32 对数频带 + 12 维 Chroma + Krumhansl 调性 + `beat_confidence` 无鼓点置信度 + 曲式自动分段），纯净模式或最小化时自动暂停实时 FFT（0% CPU）。
 
-### 2. LLM 导演与 EFX 弹性舞台 (`crates/luma-core`, `crates/luma-llm`, `src/gfx.rs`, `src/stage.wgsl`)
-- **参考 OpenAI Intelligent UI 架构**：强审美默认（Zero-Prop Aesthetic Defaults）、静态 Prompt 前缀缓存、`SceneScript v2.2` 流式 NDJSON 渐进编排、状态保持协调器（`SceneReconciler`）、24 套深浅 OKLab 策展色板（18 深色 + 6 浅宣纸色板）。
-- **安全与成本护栏**：零 `eval` RPN/栈表达式沙盒 VM（长度/深度/指令数/NaN/除零全拦截）、Runtime Sanitizer、每日预算上限 + 3 次连续失败 5 分钟熔断器、`play_epoch` 1.5s 切歌防抖、三层持久化缓存（分析/多版本场景/专辑统一主题）。
-- **云端 + 本地混合导演**：Windows 原生 Schannel (`native-tls`) 直连 OpenAI 兼容流式 API（默认适配 DeepSeek `deepseek-flash` 并自动传 `thinking: {"type": "disabled"}`），支持离线本地规则导演 0ms 零延迟接管，以及本地 `llama-server.exe` 用时拉起、用完即焚边车（GBNF `json_schema` 约束解码）。
-- **6 槽位线性 HDR DX12 管线**：`Rgba16Float` 场景（`aurora_field` / `ink_bleed` / `prism_gradient` + `halo_ring` / `orbital_lines` / `silk_ribbon` / `starfield_depth` + GPU Compute 20,000 粒子 `curl/embers/rain`）→ 半分辨率 Bloom → **GPU 零 Readback 闪烁限制器 (WCAG 2.3.1)** → AgX Tone Mapping + 胶片颗粒抖动 → Slot 5 原生分辨率 UI/歌词直通叠加；支持 `primitives/stage.wgsl` 校验热加载。
+### 2. OpenAI Intelligent UI 开放式构图舞台 (`crates/luma-core/src/canvas.rs`, `src/ui/canvas_render.rs`, `src/gfx.rs`)
+- **告别固定贴纸卡片，采用低层可组合原语**：遵循 OpenAI *How we built Intelligent UI* 核心范式，向大模型提供熟悉且无限组合的标准原语——`viewBox="0 0 1000 1000"` **标准 SVG Path**（`M/L/H/V/C/S/Q/T/A/Z`，耳切凹多边形硬件三角剖分填充）、平滑顶点渐变 `Glow`、`Circle`/`Ellipse`、`Line`、支持自定义 `shape_path` 的物理粒子 `Emitter` 与音频响应嵌套 `Group`。模型可随任意歌词或用户输入现画纸船、星海蓝鲸、旋转摩天轮、玫瑰爱心、雨幕涟漪等**不限题材**的动态画面。
+- **流式增量编排与安全护栏**：静态 Prefix Cache 系统提示（命中 `2048+` cached tokens）+ `SceneScript v2.2` 流式 NDJSON + 状态保持协调器（`SceneReconciler`）+ 24 套深浅 OKLab 策展色板（18 深色 + 6 浅宣纸）；内置零 `eval` RPN/栈表达式沙盒 VM、Runtime Sanitizer、每日预算上限 + 熔断器、`play_epoch` 1.5s 切歌防抖与三层持久化缓存。
+- **6 槽位线性 HDR DX12 + Pass 6 硬件矢量叠层**：`Rgba16Float` 极光/水墨/棱镜场景 + 20,000 GPU Compute 粒子 → 半分辨率 Bloom + 1/4 分辨率 Liquid Glass 毛玻璃模糊 → **GPU 零 Readback 闪烁限制器 (WCAG 2.3.1)** → ACES Filmic Tone Mapping → `egui-wgpu` 硬件矢量舞台与 DPI 自适应 UI 叠层。
 
-### 3. 统一 `DisplayList` 画廊极简 UI 与 Windows 集成 (`src/ui/`, `src/win32.rs`)
-- **一套 UI 双后端**：`cosmic-text`（`fontdb` 只读 memmap 系统字体，绝不调用 `load_system_fonts()`）与统一 `DisplayList` 同时服务沉浸模式（Slot 5 纹理）与纯净模式（销毁 DX12 设备 + Win32 GDI `StretchDIBits`，0 MB 显存）。
-- **4 种智能舞台构图 + 完整本地能力**：`gallery_center` / `editorial_left` / `minimal_bottom` / `poetic_vertical`、动态 WCAG AA 歌词保护罩、巨幅 `lyric_echo` 意象字、双语 + 逐字涂抹歌词（UTF-8/GBK/Big5 自动识别 + 制作人员行清洗）、2.5s 自动隐藏控制栏、迷你桌面条、桌面歌词、中文 IME 一句话灵感输入、4 态场景反馈、虚拟滚动曲库抽屉、`notify` 文件夹实时监听、M3U8 导入导出、DPAPI 密钥加密、DWM 圆角/Mica、系统托盘、全局热键、崩溃 Minidump 与绿色便携模式（同目录建 `portable.flag` 或 `data/`）。
+### 3. `egui 0.31` DPI 自适应原生前端与纯净模式双引擎 (`src/ui/egui_ui.rs`, `src/win32.rs`)
+- **沉浸模式 (`egui 0.31` + `egui-winit` + `egui-wgpu`)**：自动适配 Windows 125%/150%/200% 高分屏 DPI，融合 Apple Music 与椒盐音乐排版，配备大尺寸几何矢量控制按钮（58dp 播放主钮 + 顶栏玻璃胶囊，零 Emoji 方块）、原生解析高斯封面投影、连续 Seek/音量滑块、裸浮点击跳转歌词、`ScrollArea` 待播队列抽屉与原生 Windows 中文 IME 自由创作面板（支持一键触发开放式 AI 绘画示例）。
+- **纯净模式（0 MB 显存）**：一键（`P` / `--pure`）彻底销毁 DX12 设备并回退 `cosmic-text` memmap 字体 CPU 光栅直出（~31 MB 内存 / 0 显存）；完整支持迷你桌面条、桌面歌词、`notify` 曲库监听、M3U8 导入导出、DPAPI 密钥加密、DWM 圆角、系统托盘、全局热键与便携模式。
 
 ---
 
@@ -53,6 +52,9 @@
 
 # 通过 Windows DPAPI 加密保存云端 LLM API Key（写入本机密钥文件，无需明文）
 .\dist\luma.exe --set-api-key "sk-..."
+
+# 直接用一句话让 AI 现场自由组合 SVG / 粒子舞台（支持内置合成器或任意本地音乐）
+.\dist\luma.exe --prompt="一头发光蓝鲸缓缓游过璀璨星河与流星云海"
 
 # 自动化冒烟测试（运行 N 秒后打印遥测并安全退出）
 .\dist\luma.exe --smoke-test=4
