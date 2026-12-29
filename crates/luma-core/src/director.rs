@@ -19,8 +19,8 @@ use crate::scene::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// 导演提示词架构版本号（写入本地场景缓存以便优先选用新版电影级渐变舞台）。
-pub const PROMPT_VERSION: u32 = 3;
+/// 导演提示词架构版本号（v4: 原生 WebView2 HTML/CSS/Canvas2D 开放式微场景 + 电影级 LumaFX）。
+pub const PROMPT_VERSION: u32 = 4;
 
 /// 100% 静态系统前缀（严禁混入动态曲目/时间字段，确保稳定命中云端 Prefix Cache）。
 pub const STATIC_SYSTEM_PROMPT: &str = r##"You are Luma EFX Director — a minimalist gallery lighting & stage choreographer for a local music player.
@@ -55,7 +55,12 @@ PRIMARY CINEMATIC BUILDING BLOCK — {"kind":"atmosphere", ...} (freely stack 2-
 - "lantern_glow"  : warm floating sky lanterns & soft streetlamp halo pools drifting upward (Chengdu streets, warm night, farewell)
 Schema: {"kind":"atmosphere","effect":"<name>","color":"rose|gold|cyan|ice|sakura|amber|violet|emerald|primary|accent|#RRGGBB","secondary_color":"<optional>","density":0.6..1.3,"speed":0.4..1.8,"wind":-0.8..0.8,"opacity":0.45..0.90,"area":"full|top|bottom|right|center"}
 
-SECONDARY COMPOSABLE PRIMITIVES (use subtly for ethereal accents & soft silhouettes only — always low opacity <=0.38):
+SECONDARY OPEN-ENDED PRIMITIVES (use whenever a song or user inspiration requests ANY brand-new / bespoke scene not covered by the 14 atmospheres above — e.g. glowing blue whale, ink koi in lotus pond, cyberpunk rain train, spinning retro vinyl turntable, underwater jellyfish caustics, ferris wheel, desert caravan, clockwork cosmos):
+- {"kind":"html_scene","html":"<optional clean declarative SVG/HTML+style using CSS variables --bg0,--bg1,--accent,--primary,--ink, zero scripts/external URLs>","render_js":"<optional Canvas2D render body receiving (ctx, w, h, audio, t, theme, fx)>","opacity":0.85}
+  * audio: { rms, bass, mid, high, energy, beat_env, progress }
+  * theme: { bg, primary, secondary, accent, isLight }
+  * fx cinema helpers: fx.glow(x,y,r,color,alpha), fx.bokeh(x,y,r,color,alpha), fx.beam(x1,y1,x2,y2,width,color,alpha), fx.rgba(hex,alpha), fx.hash(n), fx.lerp(a,b,k)
+  * Keep render_js concise (15-32 lines, <=1400 chars, valid single-line JSON string with \n, NO long comments, prefer render_js over huge inline html). Your ctx is a TRANSPARENT overlay above the backdrop — NEVER fill a solid opaque full-screen background rect! Compose hero subject gracefully in the right panoramic zone (`x: 0.48..0.92 * w`, `y: 0.18..0.82 * h`) with soft multi-stop gradients & luminous glow (`'lighter'` on dark; soft ink/celadon `'source-over'` on light), NO harsh flat cartoon outlines, NO DOM/network/eval calls! Always pair with 1-2 subtle `atmosphere` layers for rich depth!
 - {"kind":"glow","x":720,"y":380,"r":320,"color":"...","opacity":0.28,"scale":"1.0 + beat_env * 0.16"}
 - {"kind":"emitter","shape":"dot|streak|ring|star|heart|snowflake|petal|butterfly|svg_path","shape_path":"<optional minimal -10..10 SVG>","motion":"fall|rise|drift|swirl|orbit|ripple","count":35,"size":18,"speed":0.8,"wind":-0.2,"color":"...","opacity":0.65,"area":"full|top|bottom|right|center"}
 - {"kind":"path","d":"<graceful minimal SVG curve in 0..1000>","fill":"...","stroke":"...","stroke_w":1.2,"glow":true,"opacity":0.28,"dy":"sin(time * 0.8) * 8"}
@@ -92,7 +97,7 @@ RULES:
      * "刮风 / 院子落叶 / 深秋垂柳" -> leaves_drift (amber/emerald) + silk_waves (breeze currents) + light_shafts
      * "雨下整夜 我的爱溢出 / Set fire to the rain" -> STACK contrasting layers: rain_parallax (ice-blue) + ember_fire (molten amber) OR rain_parallax + bokeh_hearts (warm rose) + city_bokeh!
      * "和我在成都的街头 / 熄灭的灯" -> lantern_glow (warm amber) + city_bokeh (rainy street lights) + leaves_drift + gentle rain_parallax
-     * "夜空中最亮的星 / 蓝鲸星海" -> meteor_shower (gold/ice) + silk_waves (deep azure aurora/nebula) + celestial_orb (soft halo)
+     * "夜空中最亮的星 / 蓝鲸星海" -> meteor_shower (gold/ice) + silk_waves (deep azure aurora/nebula) + celestial_orb (soft halo) — and when a bespoke subject is requested (e.g. whale / koi / cyberpunk train / jellyfish / retro vinyl / clockwork), ADD an `html_scene` layer with silky Canvas2D lighting!
    - NEVER draw clunky flat cartoon polygons or bright opaque blocks! Every scene must feel like a serene Makoto Shinkai film still or Apple Music Sing stage.
 5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and museum-grade.
 

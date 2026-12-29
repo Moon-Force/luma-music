@@ -456,3 +456,89 @@ pub fn set_current_thread_below_normal() {
 
 #[cfg(not(windows))]
 pub fn set_current_thread_below_normal() {}
+
+/// 使用 Win32 `PrintWindow(..., PW_RENDERFULLCONTENT)` 截取硬件合成窗口（支持 WebView2 DirectComposition），
+/// 保存为标准 PNG 供自动化视觉验收。
+#[cfg(windows)]
+pub fn capture_window_png(hwnd: isize, path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, GetDC, GetDIBits,
+        ReleaseDC, SelectObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS,
+    };
+    use windows_sys::Win32::Storage::Xps::PrintWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
+    let hw = hwnd as *mut c_void;
+    if hw.is_null() {
+        return Err("无效 HWND".to_string());
+    }
+
+    // SAFETY: 标准 Win32 GDI 截图流程，所有 DC/Bitmap 均在作用域结束前成对释放。
+    unsafe {
+        let mut rc: RECT = zeroed();
+        if GetClientRect(hw, &mut rc) == 0 {
+            return Err("GetClientRect 失败".to_string());
+        }
+        let w = (rc.right - rc.left).max(1) as u32;
+        let h = (rc.bottom - rc.top).max(1) as u32;
+
+        let hdc_win = GetDC(hw);
+        if hdc_win.is_null() {
+            return Err("GetDC 失败".to_string());
+        }
+        let hdc_mem = CreateCompatibleDC(hdc_win);
+        let hbm = CreateCompatibleBitmap(hdc_win, w as i32, h as i32);
+        let old = SelectObject(hdc_mem, hbm);
+
+        // PW_RENDERFULLCONTENT (2) 可直接捕获 DWM / DirectComposition 合成的 WebView2 内容
+        let ok = PrintWindow(hw, hdc_mem, PW_RENDERFULLCONTENT);
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        bmi.bmiHeader.biWidth = w as i32;
+        bmi.bmiHeader.biHeight = -(h as i32); // 自顶向下
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+        let got = GetDIBits(
+            hdc_mem,
+            hbm,
+            0,
+            h,
+            bgra.as_mut_ptr().cast(),
+            &mut bmi,
+            DIB_RGB_COLORS,
+        );
+
+        SelectObject(hdc_mem, old);
+        DeleteObject(hbm);
+        DeleteDC(hdc_mem);
+        ReleaseDC(hw, hdc_win);
+
+        if ok == 0 || got == 0 {
+            return Err(format!("PrintWindow/GetDIBits 失败 (ok={ok}, got={got})"));
+        }
+
+        // BGRA -> RGBA（确保 alpha 不透明）
+        for px in bgra.as_chunks_mut::<4>().0 {
+            px.swap(0, 2);
+            px[3] = 255;
+        }
+        let img = image::RgbaImage::from_raw(w, h, bgra)
+            .ok_or_else(|| "构造 RGBA 图像失败".to_string())?;
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        img.save(path).map_err(|e| format!("保存 PNG 失败: {e}"))
+    }
+}
+
+#[cfg(not(windows))]
+pub fn capture_window_png(_hwnd: isize, _path: &Path) -> Result<(), String> {
+    Err("仅支持 Windows 窗口截图".to_string())
+}

@@ -174,6 +174,9 @@ fn paint_list(
                     time,
                 );
             }
+            CanvasElement::HtmlScene { .. } => {
+                // `HtmlScene` 由 WebView2 沙盒舞台原生执行 HTML/CSS/SVG/Canvas2D，egui 兜底路径安全忽略。
+            }
             CanvasElement::Glow {
                 x,
                 y,

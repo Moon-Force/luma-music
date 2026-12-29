@@ -151,6 +151,18 @@ pub enum CanvasElement {
         #[serde(default = "default_area")]
         area: String,
     },
+    /// 开放式自定义 HTML/CSS/SVG + Canvas2D 动态微场景（运行于严格 `sandbox="allow-scripts"` 孤立 iframe）：
+    /// 无需改 Rust 代码即可无限适配任意新题材（赛博电车、深海水母、水墨游鱼、复古黑胶唱机、极光冰川等）！
+    HtmlScene {
+        /// 可选的声明式 HTML/SVG/CSS 片段（支持 CSS 动画、SVG 滤镜与主题 CSS 变量）
+        #[serde(default)]
+        html: String,
+        /// 可选的 Canvas2D 每帧绘制函数体，签名 `(ctx, w, h, audio, t, theme, fx)`
+        #[serde(default)]
+        render_js: String,
+        #[serde(default = "default_one_f32")]
+        opacity: f32,
+    },
     /// 可嵌套动态变换群组（将多条路径与光晕合为一体随音乐呼吸/摇摆/旋转）
     Group {
         #[serde(default = "default_mid")]
@@ -556,6 +568,21 @@ pub fn sanitize_canvas_elements(elements: Vec<CanvasElement>, depth: u32) -> Vec
                     area: clean_area,
                 });
             }
+            CanvasElement::HtmlScene {
+                html,
+                render_js,
+                opacity,
+            } => {
+                let clean_html = sanitize_scene_html(&html);
+                let clean_js = sanitize_scene_js(&render_js);
+                if !clean_html.is_empty() || !clean_js.is_empty() {
+                    out.push(CanvasElement::HtmlScene {
+                        html: clean_html,
+                        render_js: clean_js,
+                        opacity: opacity.clamp(0.12, 1.0),
+                    });
+                }
+            }
             CanvasElement::Glow { x, y, r, color, opacity, dx, dy, scale } => {
                 out.push(CanvasElement::Glow {
                     x: x.clamp(-200.0, 1200.0),
@@ -693,6 +720,88 @@ fn sanitize_expr_opt(expr: Option<String>) -> Option<String> {
             None
         }
     })
+}
+
+/// 纵深防御清洗开放式 `HtmlScene.html`（与浏览器 `iframe sandbox` + CSP 双重隔离）：
+/// 仅允许纯声明式 HTML/SVG/CSS，拒绝脚本标签、事件处理器、外网 URL 与危险嵌套标签。
+pub fn sanitize_scene_html(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const BLOCKED: [&str; 16] = [
+        "<script",
+        "</script",
+        "<iframe",
+        "<object",
+        "<embed",
+        "<meta",
+        "<base",
+        "<link",
+        "<form",
+        "javascript:",
+        "vbscript:",
+        "onload=",
+        "onerror=",
+        "onclick=",
+        "onmouseover=",
+        "src=\"http",
+    ];
+    if BLOCKED.iter().any(|tok| lower.contains(tok)) {
+        return String::new();
+    }
+    // 允许标准 SVG 命名空间，但拦截任意其他外网请求 URL
+    let stripped_ns = lower
+        .replace("http://www.w3.org/2000/svg", "")
+        .replace("http://www.w3.org/1999/xlink", "");
+    if stripped_ns.contains("http://")
+        || stripped_ns.contains("https://")
+        || stripped_ns.contains("ws://")
+        || stripped_ns.contains("wss://")
+        || stripped_ns.contains("file://")
+    {
+        return String::new();
+    }
+    trimmed.to_string()
+}
+
+/// 纵深防御清洗开放式 `HtmlScene.render_js`（在无同源权限、禁外网的沙盒 iframe 内执行）：
+/// 拒绝任何试图访问网络、存储、父窗口、IPC 或动态求值的代码。
+pub fn sanitize_scene_js(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 8192 {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    const BLOCKED: [&str; 22] = [
+        "fetch(",
+        "xmlhttprequest",
+        "websocket",
+        "eventsource",
+        "navigator.sendbeacon",
+        "import(",
+        "importscripts",
+        "window.parent",
+        "window.top",
+        "window.opener",
+        "parent.postmessage",
+        "top.postmessage",
+        "ipc.postmessage",
+        "document.cookie",
+        "localstorage",
+        "sessionstorage",
+        "indexeddb",
+        "eval(",
+        "new function",
+        "constructor.constructor",
+        "http://",
+        "https://",
+    ];
+    if BLOCKED.iter().any(|tok| lower.contains(tok)) {
+        return String::new();
+    }
+    trimmed.to_string()
 }
 
 fn sanitize_color_token(c: &str) -> String {
@@ -940,5 +1049,20 @@ mod tests {
             assert!(dy.is_some());
             assert_eq!(color, "#FF6699");
         }
+    }
+
+    #[test]
+    fn html_scene_sanitizer_allows_svg_and_canvas_js_but_blocks_xss_and_network() {
+        let valid_svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="40" fill="var(--accent)"/></svg>"#;
+        assert!(!sanitize_scene_html(valid_svg).is_empty());
+        assert!(sanitize_scene_html("<script>alert(1)</script>").is_empty());
+        assert!(sanitize_scene_html("<img src=\"https://evil.example/a.png\">").is_empty());
+        assert!(sanitize_scene_html("<div onclick=\"alert(1)\">x</div>").is_empty());
+
+        let valid_js = "fx.glow(w * 0.6, h * 0.4, 180, theme.accent, 0.35 + audio.beat_env * 0.2);";
+        assert!(!sanitize_scene_js(valid_js).is_empty());
+        assert!(sanitize_scene_js("fetch('https://evil.example')").is_empty());
+        assert!(sanitize_scene_js("window.parent.ipc.postMessage('x')").is_empty());
+        assert!(sanitize_scene_js("document.cookie").is_empty());
     }
 }

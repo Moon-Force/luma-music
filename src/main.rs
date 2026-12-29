@@ -10,6 +10,7 @@ mod cover;
 mod gfx;
 mod telemetry;
 mod ui;
+mod webview_ui;
 mod win32;
 
 use audio::{analyze_track_offline, AudioCommand, AudioEngine, AudioEvent};
@@ -43,6 +44,7 @@ use ui::canvas_render::CanvasRenderCache;
 use ui::cpu_raster::{DisplayList, DisplayRasterizer};
 use ui::egui_ui::{build_egui_frame, init_egui_fonts, CoverTextureCache, EguiFrameInput, EguiFrameOutput};
 use ui::{build_ui_display_list, HitZone, Rect, UiAction, UiFrameInput, WindowMode};
+use webview_ui::{all_web_palettes, WebIpcEvent, WebPalette, WebUiHost};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, WindowEvent};
@@ -183,7 +185,14 @@ struct LumaApp {
     cli_session_flags: bool,
     initial_inputs: Vec<PathBuf>,
 
-    // 严格声明顺序：gfx 必须在 window 之前声明，确保即使意外 unwind 也先释放 DXGI SwapChain 再销毁 HWND
+    // 严格声明顺序：web_ui 与 gfx 必须在 window 之前声明，确保先释放 WebView2/DXGI 再销毁 HWND
+    web_ui: Option<WebUiHost>,
+    web_ipc_tx: Sender<WebIpcEvent>,
+    web_ipc_rx: Receiver<WebIpcEvent>,
+    cover_rev: u64,
+    web_state_dirty: bool,
+    last_web_state_push: Instant,
+    last_web_tick_push: Instant,
     gfx: Option<GfxStage>,
     audio: Option<AudioEngine>,
     window: Option<Arc<Window>>,
@@ -336,6 +345,7 @@ impl LumaApp {
         };
         let pre_vol = config.volume.max(0.2);
         let now = Instant::now();
+        let (web_ipc_tx, web_ipc_rx) = unbounded::<WebIpcEvent>();
         let egui_ctx = egui::Context::default();
         init_egui_fonts(&egui_ctx);
         Self {
@@ -348,6 +358,13 @@ impl LumaApp {
             screenshot_path,
             cli_session_flags,
             initial_inputs,
+            web_ui: None,
+            web_ipc_tx,
+            web_ipc_rx,
+            cover_rev: 0,
+            web_state_dirty: true,
+            last_web_state_push: now,
+            last_web_tick_push: now,
             window: None,
             hwnd: 0,
             egui_ctx,
@@ -461,12 +478,232 @@ impl LumaApp {
         win32::unregister_global_hotkeys(self.hwnd);
         win32::remove_tray_icon(self.hwnd);
         self.save_config();
+        self.web_ui = None;
         if let Some(gfx) = self.gfx.take() {
             gfx.wait_idle_and_drop();
         }
         self.audio = None;
         self.window = None;
         event_loop.exit();
+    }
+
+    fn sync_web_cover(&mut self) {
+        self.cover_rev = self.cover_rev.wrapping_add(1);
+        if let Some(wu) = &self.web_ui {
+            wu.update_cover(self.current_cover.as_ref());
+        }
+        self.web_state_dirty = true;
+    }
+
+    fn init_immersive_renderer(&mut self) {
+        let Some(win) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        if self.window_mode == WindowMode::Immersive {
+            if self.web_ui.is_none() {
+                let wv_dir = self.paths.root.join("webview2");
+                match WebUiHost::new(&win, wv_dir, self.web_ipc_tx.clone()) {
+                    Ok(host) => {
+                        host.update_cover(self.current_cover.as_ref());
+                        self.gfx = None;
+                        self.web_ui = Some(host);
+                        self.web_state_dirty = true;
+                        return;
+                    }
+                    Err(e) => {
+                        eprintln!("[Luma] WebView2 初始化回退至 DX12 舞台: {e}");
+                    }
+                }
+            } else {
+                return;
+            }
+        }
+        if self.gfx.is_none() {
+            let pdir = self.paths.primitives_dir();
+            match GfxStage::new(win, self.governor.tier, Some(&pdir)) {
+                Ok(stage) => self.gfx = Some(stage),
+                Err(e) => {
+                    eprintln!("[Luma] GPU 初始化失败，自动降级纯净 CPU 渲染模式: {e}");
+                    self.config.pure_mode = true;
+                }
+            }
+        }
+    }
+
+    fn poll_web_ipc(&mut self, event_loop: &ActiveEventLoop) {
+        let events: Vec<WebIpcEvent> = self.web_ipc_rx.try_iter().collect();
+        for ev in events {
+            match ev {
+                WebIpcEvent::Ready => {
+                    if let Some(wu) = &mut self.web_ui {
+                        wu.ready = true;
+                        wu.update_cover(self.current_cover.as_ref());
+                    }
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::Ui(act) => {
+                    self.handle_ui_action(act, event_loop);
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::SetVolume(v) => {
+                    self.apply_volume(v);
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::VolumeRel(d) => {
+                    self.apply_volume(self.config.volume + d);
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::SeekRel(delta) => {
+                    if let Some(audio) = &self.audio {
+                        let cur = audio.shared.audible_time_ms() as i64;
+                        self.seek_to_ms((cur + delta).max(0) as u64);
+                    }
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::SubmitMood(prompt) => {
+                    self.mood_text = prompt.clone();
+                    self.direct_custom_prompt(prompt);
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::ToggleHud => {
+                    self.show_hud = !self.show_hud;
+                    self.web_state_dirty = true;
+                }
+                WebIpcEvent::DroppedPaths(paths) => {
+                    self.ingest_paths(paths);
+                    self.web_state_dirty = true;
+                }
+            }
+        }
+    }
+
+    fn push_web_state(&mut self, paused: bool, dev_name: &str) {
+        if !self.web_ui.as_ref().map(|w| w.ready).unwrap_or(false) {
+            return;
+        }
+        let cur_track = self.queue.current();
+        let title = cur_track
+            .map(|t| t.title.clone())
+            .unwrap_or_else(|| "Nocturne in Glass".into());
+        let artist = cur_track
+            .map(|t| t.artist.clone())
+            .unwrap_or_else(|| "Luma Built-in Ambient Synth".into());
+        let fmt_badge = cur_track
+            .map(|t| t.format_label.clone())
+            .unwrap_or_else(|| "SYNTH · 48kHz".into());
+        let dur_ms = cur_track.map(|t| t.duration_ms).unwrap_or(0);
+        let lyrics: Vec<serde_json::Value> = self
+            .current_lyrics
+            .clean_lines_rich()
+            .into_iter()
+            .map(|(idx, time_ms, text, tr)| {
+                serde_json::json!({
+                    "idx": idx,
+                    "time_ms": time_ms,
+                    "text": text,
+                    "translation": tr,
+                })
+            })
+            .collect();
+        let storyboard: Vec<serde_json::Value> = self
+            .reconciler
+            .scene
+            .lyric_visuals
+            .iter()
+            .map(|v| {
+                let is_active = self
+                    .active_visual
+                    .as_ref()
+                    .map(|a| a.from_line == v.from_line && a.title == v.title)
+                    .unwrap_or(false);
+                let has_html = v
+                    .elements
+                    .iter()
+                    .any(|e| matches!(e, luma_core::CanvasElement::HtmlScene { .. }));
+                let seek_ms = self.current_lyrics.lines.get(v.from_line).map(|l| l.time_ms);
+                serde_json::json!({
+                    "from_line": v.from_line,
+                    "to_line": v.to_line,
+                    "title": v.title,
+                    "active": is_active,
+                    "has_html": has_html,
+                    "seek_ms": seek_ms,
+                })
+            })
+            .collect();
+        let queue_items: Vec<serde_json::Value> = self
+            .queue
+            .tracks
+            .iter()
+            .map(|t| {
+                serde_json::json!({
+                    "title": t.title,
+                    "artist": t.artist,
+                    "duration_ms": t.duration_ms,
+                })
+            })
+            .collect();
+        let bg_type = self
+            .reconciler
+            .scene
+            .base_layers
+            .first()
+            .map(|l| l.layer_type.as_str())
+            .unwrap_or("aurora_field");
+        let open_dialog = if self.show_ai_popover {
+            self.show_ai_popover = false;
+            Some("ai")
+        } else if self.show_library {
+            self.show_library = false;
+            Some("queue")
+        } else if self.show_settings {
+            self.show_settings = false;
+            Some("settings")
+        } else {
+            None
+        };
+        let av_off = self.config.av_offset_for(dev_name);
+        let payload = serde_json::json!({
+            "title": title,
+            "artist": artist,
+            "format_badge": fmt_badge,
+            "rationale": self.reconciler.scene.theme.rationale,
+            "duration_ms": dur_ms,
+            "paused": paused,
+            "muted": self.muted,
+            "volume": self.config.volume,
+            "has_cover": self.current_cover.is_some(),
+            "cover_rev": self.cover_rev,
+            "palette": WebPalette::from_palette(&self.current_palette),
+            "palettes": all_web_palettes(),
+            "bg_type": bg_type,
+            "visual_key": self.visual_key,
+            "active_visual": self.active_visual,
+            "storyboard": storyboard,
+            "lyrics": lyrics,
+            "queue": queue_items,
+            "queue_idx": self.queue.current_track_index().unwrap_or(0),
+            "toast": self.toast.as_ref().map(|(s, _)| s.as_str()),
+            "show_hud": self.show_hud,
+            "open_dialog": open_dialog,
+            "reduce_motion": self.effective_reduce_motion(),
+            "director_mode": format!("{:?}", self.config.director_mode),
+            "privacy_mode": format!("{:?}", self.config.privacy_mode),
+            "surface_pref": self.config.user_surface_pref,
+            "replaygain": format!("{:?}", self.config.replaygain_mode),
+            "wasapi": format!("{:?}", self.config.wasapi_mode),
+            "lyric_offset_ms": self.config.lyric_offset_ms,
+            "av_offset_ms": av_off,
+            "device_name": dev_name,
+            "today_tracks": self.ledger.today_tracks,
+            "daily_budget": self.config.daily_track_budget,
+            "kv_hit_pct": self.ledger.cache_hit_ratio() * 100.0,
+            "total_cached_tok": self.ledger.total_cached_tokens,
+            "total_prompt_tok": self.ledger.total_prompt_tokens,
+        });
+        if let Some(wu) = &self.web_ui {
+            wu.push_state(&payload);
+        }
     }
 
     /// 切换或加载队列中的当前曲目（0ms 本地规则保底 + 1.5s 防抖触发云端流式导演 + 预加载下一首 Gapless）。
@@ -511,6 +748,7 @@ impl LumaApp {
 
         // 2. 加载封面缩略图与歌词
         self.current_cover = load_or_cache_cover(&track, &self.paths.cache_covers_dir());
+        self.sync_web_cover();
         let onsets = cached_ana
             .as_ref()
             .map(|a| a.onset_times_ms.as_slice())
@@ -693,22 +931,17 @@ impl LumaApp {
                 .store(!self.config.pure_mode && !self.minimized, Ordering::Relaxed);
         }
         if self.config.pure_mode {
+            self.web_ui = None; // 彻底销毁 WebView2 实例释放渲染子进程内存
             self.gfx = None; // 销毁 DX12 Device 与全部离屏纹理，归还显存与驱动常驻内存
-            self.set_toast("已进入纯净模式（GPU 设备已释放 · 0 MB 显存）");
-        } else if let Some(win) = &self.window {
-            let pdir = self.paths.primitives_dir();
-            match GfxStage::new(Arc::clone(win), self.governor.tier, Some(&pdir)) {
-                Ok(stage) => {
-                    self.gfx = Some(stage);
-                    self.set_toast("已恢复沉浸 HDR 特效舞台");
-                }
-                Err(e) => {
-                    self.config.pure_mode = true;
-                    self.set_toast(format!("重建 GPU 舞台失败: {e}"));
-                }
+            self.set_toast("已进入纯净模式（WebView2 与 GPU 已释放 · 0 MB 显存）");
+        } else {
+            self.init_immersive_renderer();
+            if !self.config.pure_mode {
+                self.set_toast("已恢复沉浸 HTML / 动态视觉舞台");
             }
         }
         self.ui_dirty = true;
+        self.web_state_dirty = true;
     }
 
     fn toggle_window_mode(&mut self, target: WindowMode) {
@@ -726,12 +959,14 @@ impl LumaApp {
                     win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, false);
                 }
                 WindowMode::MiniBar => {
+                    self.web_ui = None;
                     let _ = win.request_inner_size(LogicalSize::new(400.0, 84.0));
                     win.set_decorations(false);
                     win32::set_window_overlay_flags(self.hwnd, true, false);
                     win32::apply_dwm_style(self.hwnd, self.current_palette.surface == SurfaceMode::Dark, true);
                 }
                 WindowMode::DesktopLyrics => {
+                    self.web_ui = None;
                     let _ = win.request_inner_size(LogicalSize::new(780.0, 96.0));
                     win.set_decorations(false);
                     win32::set_window_overlay_flags(self.hwnd, true, false);
@@ -739,7 +974,11 @@ impl LumaApp {
                 }
             }
         }
+        if !self.config.pure_mode {
+            self.init_immersive_renderer();
+        }
         self.ui_dirty = true;
+        self.web_state_dirty = true;
     }
 
     fn seek_to_ms(&mut self, target_ms: u64) {
@@ -1175,6 +1414,7 @@ impl LumaApp {
                             self.current_raw_lrc = raw;
                             self.current_cover =
                                 load_or_cache_cover(&tr, &self.paths.cache_covers_dir());
+                            self.sync_web_cover();
                             let lh = lyrics_content_hash(&self.current_raw_lrc);
                             if let Some(sc) = self.cache.load_best_scene(&tr.track_id, &lh) {
                                 self.reconciler = SceneReconciler::new(sc);
@@ -1447,15 +1687,10 @@ impl ApplicationHandler for LumaApp {
             None,
         ));
 
+        self.window = Some(window);
+
         if !self.config.pure_mode {
-            let pdir = self.paths.primitives_dir();
-            match GfxStage::new(Arc::clone(&window), self.governor.tier, Some(&pdir)) {
-                Ok(stage) => self.gfx = Some(stage),
-                Err(e) => {
-                    eprintln!("[Luma] GPU 初始化失败，自动降级纯净 CPU 渲染模式: {e}");
-                    self.config.pure_mode = true;
-                }
-            }
+            self.init_immersive_renderer();
         }
 
         let default_dev_off = self.config.av_offset_for("Default Audio Device");
@@ -1472,8 +1707,6 @@ impl ApplicationHandler for LumaApp {
             }
             Err(e) => eprintln!("[Luma] 音频引擎启动失败: {e}"),
         }
-
-        self.window = Some(window);
 
         if !self.initial_inputs.is_empty() {
             let paths = std::mem::take(&mut self.initial_inputs);
@@ -1525,6 +1758,9 @@ impl ApplicationHandler for LumaApp {
                 }
                 if !self.minimized {
                     self.rasterizer.resize(new_size.width, new_size.height);
+                    if let Some(wu) = &self.web_ui {
+                        wu.resize(new_size.width, new_size.height);
+                    }
                     if let Some(gfx) = &mut self.gfx {
                         gfx.resize(new_size, self.governor.tier);
                     }
@@ -1819,6 +2055,7 @@ impl ApplicationHandler for LumaApp {
             }
             WindowEvent::RedrawRequested => {
                 self.poll_background_messages();
+                self.poll_web_ipc(event_loop);
 
                 let should_exit_smoke = self
                     .smoke_exit_secs
@@ -1982,6 +2219,12 @@ impl ApplicationHandler for LumaApp {
                 if desired_key != self.visual_key {
                     self.visual_key = desired_key;
                     self.target_visual = desired_vis;
+                    if self.web_ui.is_some() {
+                        // WebView2 沙盒舞台自带 0.85s 平滑渐变切换，直接同步目标分镜
+                        self.active_visual = self.target_visual.clone();
+                        self.visual_alpha = 1.0;
+                        self.web_state_dirty = true;
+                    }
                 }
                 let active_key = self
                     .active_visual
@@ -2095,7 +2338,65 @@ impl ApplicationHandler for LumaApp {
                 let echo_ref = self.active_echo.as_ref().map(|(s, _)| (s.as_str(), 1.0f32));
                 let toast_ref = self.toast.as_ref().map(|(s, _)| s.as_str());
 
-                if !self.config.pure_mode {
+                if !self.config.pure_mode && self.web_ui.is_some() {
+                    // 沉浸模式（WebView2 HTML 现代前端 + 沙盒开放式 LumaFX/Canvas2D 动态舞台）
+                    self.telemetry.record_frame(dt, 0.5);
+                    if self.web_state_dirty
+                        || (self.ui_dirty
+                            && now.duration_since(self.last_web_state_push)
+                                >= Duration::from_millis(120))
+                    {
+                        self.web_state_dirty = false;
+                        self.ui_dirty = false;
+                        self.last_web_state_push = now;
+                        self.push_web_state(paused, &dev_name);
+                    }
+                    if now.duration_since(self.last_web_tick_push) >= Duration::from_millis(16) {
+                        self.last_web_tick_push = now;
+                        if let Some(wu) = &self.web_ui {
+                            let tick = serde_json::json!({
+                                "time": elapsed,
+                                "position_ms": pos_ms,
+                                "duration_ms": dur_ms,
+                                "active_lyric_idx": active_lyric_idx,
+                                "rms": sig.rms,
+                                "bass": sig.bass,
+                                "mid": sig.mid,
+                                "high": sig.high,
+                                "energy": sig.energy,
+                                "beat_env": sig.beat_env,
+                                "palette": WebPalette::from_palette(&self.current_palette),
+                                "echo_word": self.active_echo.as_ref().map(|(w, _)| w.as_str()),
+                                "fps": self.telemetry.fps_ema,
+                                "priv_mb": priv_mb,
+                                "underruns": self.telemetry.underruns(),
+                                "kv_hit_pct": self.ledger.cache_hit_ratio() * 100.0,
+                                "total_cached_tok": self.ledger.total_cached_tokens,
+                                "total_prompt_tok": self.ledger.total_prompt_tokens,
+                            });
+                            wu.push_tick(&tick);
+                        }
+                    }
+
+                    if should_exit_smoke {
+                        if let Some(shot_path) = self.screenshot_path.take() {
+                            match win32::capture_window_png(self.hwnd, &shot_path) {
+                                Ok(()) => println!("LUMA_SCREENSHOT_OK path={}", shot_path.display()),
+                                Err(e) => eprintln!("LUMA_SCREENSHOT_ERR {e}"),
+                            }
+                        }
+                        println!(
+                            "LUMA_SMOKE_OK engine=webview2_html fps={:.1} priv_mb={:.1} ws_mb={:.1} underruns={} pure=false visuals={}",
+                            self.telemetry.fps_ema,
+                            priv_mb,
+                            ws_mb,
+                            self.telemetry.underruns(),
+                            self.reconciler.scene.lyric_visuals.len()
+                        );
+                        self.shutdown(event_loop);
+                        return;
+                    }
+                } else if !self.config.pure_mode {
                     // 沉浸模式：1. egui 构建 DPI 自适应前端 + 开放式 OpenAI Intelligent UI 矢量舞台
                     let mut egui_out = EguiFrameOutput::default();
                     let raw_input = match (self.window.as_ref(), self.egui_state.as_mut()) {
@@ -2373,11 +2674,25 @@ impl ApplicationHandler for LumaApp {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
-        if !self.minimized {
-            if let Some(w) = &self.window {
-                w.request_redraw();
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.minimized {
+            return;
+        }
+        if self.web_ui.is_some() {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(
+                Instant::now() + Duration::from_millis(16),
+            ));
+            if self.last_web_tick_push.elapsed() >= Duration::from_millis(15)
+                || self.web_state_dirty
+                || self.ui_dirty
+                || !self.web_ipc_rx.is_empty()
+            {
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
             }
+        } else if let Some(w) = &self.window {
+            w.request_redraw();
         }
     }
 }

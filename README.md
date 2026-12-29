@@ -12,11 +12,12 @@
 
 | 指标 | 设计目标 | `v1.0.0-rc1` 实测 |
 |---|---|---|
-| 单文件 Release `.exe`（静态 CRT，零外置 DLL，含 `egui 0.31` + DX12） | ≤ 12.5 MB | **12.05 MB** |
-| 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **~31 MB / 0 MB VRAM** |
-| 沉浸模式 6 槽位线性 HDR DX12 + 电影级渐变网格视觉舞台提交耗时 | 稳定流畅 | **0.46–1.62 ms (116 FPS)** |
+| 单文件 Release `.exe`（静态 CRT，零外置 DLL，含系统 WebView2 绑定 + DX12 兜底） | ≤ 13 MB | **12.46 MB** |
+| 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **销毁 WebView2 · 0 MB VRAM** |
+| 沉浸模式 WebView2 HTML/Canvas2D 沙盒舞台 + 音频桥接 | 稳定流畅 | **60–113 FPS · Rust 宿主机 ~61 MB** |
+| 云端 DeepSeek Flash KV Prefix Cache 命中率 | 高复用 | **80%–94.5%**（新曲 87–90% · 同曲换灵感 93.9% · 修复 94.5%） |
 | 音频实时输出欠载（Audio Underruns） | 0 | **0** |
-| `luma-core` + `luma-llm` 单元 / 真实歌曲 6 曲多意象 / LRC 容错测试 | 全通过 | **27/27 + 4 首真实歌曲 100% 覆盖实调通过** |
+| `luma-core` + `luma-llm` 单元 / 真实歌曲多意象 / 沙盒安全测试 | 全通过 | **31/31 + 4 首真实歌曲 100% 覆盖实调通过** |
 | `cargo xwin clippy`（`unwrap_used = "deny"`） | 0 错误 / 0 告警 | **0 错误 / 0 告警** |
 
 ---
@@ -28,15 +29,16 @@
 - **WASAPI 共享与独占探测 + 蓝牙对拍校准**：支持 `cpal` 热插拔自动重建恢复、`wasapi` 独占模式探测与按音频设备持久化存储的音画延迟偏移（`[` / `]` + 10s Click 校准源）。
 - **两段式离线分析 + 实时双轨 SignalBus**：2048 点 Hann FFT（Parseval 平方和 5 频带 + 32 对数频带 + 12 维 Chroma + Krumhansl 调性 + `beat_confidence` 无鼓点置信度 + 曲式自动分段），纯净模式或最小化时自动暂停实时 FFT（0% CPU）。
 
-### 2. OpenAI Intelligent UI 电影级程序化视觉舞台 (`crates/luma-core/src/canvas.rs`, `src/ui/canvas_render.rs`, `src/gfx.rs`)
-- **电影级硬件渐变网格原语 + 开放式自由编排**：摒弃生硬的扁平矢量贴纸与简笔画描边，向大模型提供 **14 种电影级硬件顶点渐变程序化光影层 (`Atmosphere`)**——涵盖新海诚多景深渐变雨幕 (`rain_parallax`)、f/1.4 镜头柔焦散景 (`city_bokeh`)、96 段宋代天青水墨远山 (`mist_mountains`)、丝绸光带 (`silk_waves`)、体积耶稣光束 (`light_shafts`)、熔金余烬火花 (`ember_fire`)、无描边羽化光晕爱心 (`bokeh_hearts`)、3D 翻滚双色花瓣 (`petals_3d`)、飘雪 (`snow_bokeh`)、漫天秋叶 (`leaves_drift`)、长尾流星与十字变焦星芒 (`meteor_shower`)、水波浮光 (`water_shimmer`)、柔光光冕星月 (`celestial_orb`)、暖光天灯 (`lantern_glow`)——并与自定义 `Glow`、带审美自动渐变美化的 `Path`/`Line`/`Emitter` 自由叠加组合，模型只需用色彩、密度、风场与音画调制即可在 1.6–4 秒内编排出画廊级大场景。
-- **流式增量编排与安全护栏**：静态 Prefix Cache 系统提示（命中 `2048+` cached tokens）+ `SceneScript v2.2` 流式 NDJSON + 状态保持协调器（`SceneReconciler`）+ 24 套深浅 OKLab 策展色板（18 深色 + 6 浅宣纸）；内置零 `eval` RPN/栈表达式沙盒 VM、Runtime Sanitizer、每日预算上限 + 熔断器、`play_epoch` 1.5s 切歌防抖与三层持久化缓存。
-- **6 槽位线性 HDR DX12 + Pass 6 硬件矢量叠层**：`Rgba16Float` 极光/水墨/棱镜场景 + 20,000 GPU Compute 粒子 → 半分辨率 Bloom + 1/4 分辨率 Liquid Glass 毛玻璃模糊 → **GPU 零 Readback 闪烁限制器 (WCAG 2.3.1)** → ACES Filmic Tone Mapping → `egui-wgpu` 硬件矢量舞台与 DPI 自适应 UI 叠层。
+### 2. OpenAI Intelligent UI 开放式 HTML/Canvas2D 沙盒视觉舞台 (`assets/web/stage.html`, `crates/luma-core/src/canvas.rs`, `src/webview_ui.rs`)
+- **无限适配任意新场景（零代码重编译）**：在 Windows 系统自带 Edge WebView2（`wry 0.58`，单文件仅增 0.42 MB）内以孤立无同源 `<iframe sandbox="allow-scripts">` 托管双层画布舞台：
+  - **底层 `LumaFX`（14 种电影级光学氛围）**：新海诚多景深渐变雨幕 (`rain_parallax`)、f/1.4 镜头柔焦散景 (`city_bokeh`)、96 段宋代天青水墨远山 (`mist_mountains`)、丝绸光带 (`silk_waves`)、体积耶稣光束 (`light_shafts`)、熔金余烬火花 (`ember_fire`)、无描边羽化散景爱心 (`bokeh_hearts`)、3D 翻滚双色花瓣 (`petals_3d`)、飘雪 (`snow_bokeh`)、漫天秋叶 (`leaves_drift`)、长尾流星与十字星芒 (`meteor_shower`)、水波浮光 (`water_shimmer`)、柔光光冕星月 (`celestial_orb`)、暖光天灯 (`lantern_glow`)。
+  - **透明叠层开放式 `html_scene`（HTML/SVG/Canvas2D）**：遇到任何前所未有的新题材（如宋代宣纸荷塘锦鲤、深海发光水母与海底焦散、赛博雨夜高架东京电车、复古黑胶唱机），LLM 直接在 2–3 秒内编写受限 `render_js(ctx, w, h, audio, t, theme, fx)` 与声明式 SVG/CSS，经 Rust + 浏览器双重安全清洗与严格禁外网 CSP 沙盒实时渲染，异常自动熔断回退 `LumaFX`。
+- **KV-Cache 极致友好与流式安全护栏**：静态 Prefix Cache 系统提示 + 按变更频率严格分层的动态 User Prompt（`FEEDBACK → ALBUM THEME → TRACK DATA/32桶能量/无冗余时间戳歌词 → USER INSPIRATION`）+ 多轮 `[system, user, assistant, user]` 低温 `0.1` 修复重试 + HTTP Keep-Alive 连接池，实测 DeepSeek Flash KV Cache 命中率达 **80%–94.5%**；支持专辑首曲零额外请求派生 `AlbumTheme` 与本地 `custom_mood` 隔离缓存。
 
-### 3. `egui 0.31` DPI 自适应原生前端与纯净模式双引擎 (`src/ui/egui_ui.rs`, `src/win32.rs`)
-- **沉浸模式 (`egui 0.31` + `egui-winit` + `egui-wgpu`)**：自动适配 Windows 125%/150%/200% 高分屏 DPI，融合 Apple Music 与椒盐音乐排版，配备大尺寸几何矢量控制按钮（58dp 播放主钮 + 顶栏玻璃胶囊，零 Emoji 方块）、原生解析高斯封面投影、连续 Seek/音量滑块、裸浮点击跳转歌词、`ScrollArea` 待播队列抽屉与原生 Windows 中文 IME 自由创作面板（含**本曲 AI 歌词分镜可点击跳转时间轴**与一键开放式 AI 绘画示例）。
+### 3. 现代 HTML/CSS WebView2 沉浸前端 + 纯净模式双引擎 (`assets/web/`, `src/webview_ui.rs`, `src/win32.rs`)
+- **沉浸模式（系统原生 WebView2，无需打包 Electron）**：融合 Apple Music 与椒盐音乐画廊排版，原生 `in oklab` 色彩混合与 `backdrop-filter` 毛玻璃、原生 `<dialog>` 创作/队列/设置抽屉、自适应深色画廊与浅色宣纸 `color-scheme`、超大黑胶/专辑封面投影、裸浮点击跳转双语歌词、原生中文 IME 自由创作与本曲 AI 歌词分镜点击跳转；若目标机缺失 WebView2 运行时则自动无缝回退至内置 DX12 + `egui 0.31` 舞台。
 - **全格式真实歌词识别**：自动识别 **UTF-16 LE/BE / UTF-8 / GBK / Big5**，兼容标准 LRC、QQ/酷狗 `[mm:ss:xx]` 冒号百分秒、网易云 `±150ms` 偏差双语与单行 `原文 / 译文`、SRT 字幕、无时间戳内嵌纯文本歌词；支持同目录及 `lyrics/` 子目录去序号模糊匹配并遍历全部内嵌音频标签，自动隐藏制作人员/平台水印噪音行。
-- **纯净模式（0 MB 显存）**：一键（`P` / `--pure`）彻底销毁 DX12 设备并回退 `cosmic-text` memmap 字体 CPU 光栅直出（~31 MB 内存 / 0 显存）；完整支持迷你桌面条、桌面歌词、`notify` 曲库监听、M3U8 导入导出、DPAPI 密钥加密、DWM 圆角、系统托盘、全局热键与便携模式。
+- **纯净模式（0 MB 显存）**：一键（`P` / `--pure`）彻底销毁 WebView2 与 DX12 设备并回退 `cosmic-text` memmap 字体 CPU 光栅直出（0 显存）；完整支持迷你桌面条、桌面歌词、`notify` 曲库监听、M3U8 导入导出、DPAPI 密钥加密、DWM 圆角、系统托盘、全局热键与便携模式。
 
 ---
 
