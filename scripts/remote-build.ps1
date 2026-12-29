@@ -137,17 +137,19 @@ try {
     $ProfileDir = if ($Release) { "release" } else { "debug" }
     $ReleaseFlag = if ($Release) { "--release" } else { "" }
 
+    $PathInit = 'source ~/.cargo/env && if [ -d "$HOME/rust-llvm/bin" ]; then export PATH="$HOME/rust-llvm/bin:$PATH"; fi'
+
     if ($SyncOnly) {
         $BuildCmd = "echo '==> 源码已同步至 $RemoteDir'"
         Write-Host "==> [2/3] 仅同步源码到 ${RemoteHost}:$RemoteDir ..." -ForegroundColor Cyan
     } elseif ($Test) {
-        $BuildCmd = "source ~/.cargo/env && cd $RemoteDir && ${ProxyPrefix}cargo test -j $Jobs $CargoArgs"
-        Write-Host "==> [2/3] 远程运行原生 Linux 单元测试 (cargo test -j $Jobs)..." -ForegroundColor Cyan
+        $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo test -p luma-core -j $Jobs $CargoArgs"
+        Write-Host "==> [2/3] 远程运行原生 Linux 纯核心单元测试 (cargo test -p luma-core -j $Jobs)..." -ForegroundColor Cyan
     } elseif ($Check) {
-        $BuildCmd = "source ~/.cargo/env && cd $RemoteDir && ${ProxyPrefix}cargo xwin clippy --target $Target -j $Jobs $CargoArgs"
+        $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo xwin clippy --target $Target -j $Jobs $CargoArgs"
         Write-Host "==> [2/3] 远程运行 Windows 目标检查 (cargo xwin clippy)..." -ForegroundColor Cyan
     } else {
-        $BuildCmd = "source ~/.cargo/env && cd $RemoteDir && ${ProxyPrefix}cargo xwin build --target $Target $ReleaseFlag -j $Jobs $CargoArgs"
+        $BuildCmd = "$PathInit && cd $RemoteDir && ${ProxyPrefix}cargo xwin build --target $Target $ReleaseFlag -j $Jobs $CargoArgs"
         Write-Host "==> [2/3] 远程交叉编译 ($Target / $ProfileDir / -j $Jobs)..." -ForegroundColor Cyan
     }
 
@@ -176,7 +178,7 @@ try {
     $RemoteExe = "$RemoteDir/target/$Target/$ProfileDir/$BinName.exe"
     $LocalExe = Join-Path $DistDir "$BinName.exe"
 
-    & scp "${RemoteHost}:${RemoteExe}" $LocalExe
+    & scp -C "${RemoteHost}:${RemoteExe}" $LocalExe
     if ($LASTEXITCODE -ne 0) { throw "拉回 $RemoteExe 失败，请检查 Cargo.toml 中 [[bin]] / package.name 是否为 '$BinName'" }
 
     $ExeMB = [math]::Round((Get-Item $LocalExe).Length / 1MB, 2)

@@ -1,6 +1,6 @@
 # 动态 LLM 特效本地音乐播放器 · 总体设计与弹性框架方案
 
-> 版本：v1.2（工程落地深化稿，修订记录见第 14 节）
+> 版本：v1.3（融合流式渐进渲染、强默认原语与状态保持协调器思想，参考 OpenAI Intelligent UI 架构原则；修订记录见第 14 节）
 > 代号建议：**Luma**（光 · 留白 · 律动）/ 内部框架名：**EFX（Elastic FX Framework，弹性特效框架）**
 > 平台首发：Windows 10/11 x64（架构预留 macOS / Linux 移植层）
 > 核心约束：歌词与音乐语义双驱动的动态特效、弹性可扩展框架、简洁高级的界面质感、极致运行占用。
@@ -15,7 +15,7 @@
 | --- | --- | --- |
 | LLM 生成 vs 运行占用最小 | 常驻本地大模型（多占 1–8GB 内存）；或引入 Electron/Node/Python 运行时（多占 300MB–1GB 内存） | **LLM 只当“导演”，不当“画师”**：LLM 异步产出声明式场景脚本（JSON，仅几 KB），本地 GPU 渲染器负责 60/120fps 实时画面；LLM 推理“用时加载、用完即焚” |
 | 音乐/歌词契合 vs 实时性 | 逐帧调用 LLM（延迟 1–3s，永远慢半拍，费用爆炸） | **两段式全曲离线预分析 + 分析结果永久缓存 + 时间轴预生成 + 按“可闻时间”触发**：快速通道先出能量包络与节拍网格，结构/调性精分析后补；结果按音频指纹缓存，每首歌只算一次。连同带时间戳歌词发给 LLM 生成整曲“分镜脚本”，运行时以**音频设备真实播放位置**（扣除输出延迟）为时钟精确触发，而非解码时钟 |
-| 弹性框架 vs 安全稳定 | 让 LLM 直接写代码/WGSL 动态编译（语法错误卡帧、着色器炸弹、安全风险） | **受控原语目录 + JSON 场景协议 + 白名单表达式绑定 + 符号时间锚点**：LLM 只能在安全原语与参数空间内编排，只引用段落/歌词行/词/拍等符号锚点（不写毫秒），沙箱化解释执行；参数变化按类型走弹簧或包络平滑，永不跳变 |
+| 弹性框架 vs 安全稳定 | 让 LLM 直接写代码/WGSL 动态编译（语法错误卡帧、着色器炸弹、安全风险）；或只给死板预设模板卡（稍换曲风就千篇一律） | **受控可组合原语 + 强审美默认 + 流式 NDJSON 协议 + 状态保持协调器**：参考 OpenAI Intelligent UI 的中间层甜点区思想——每个原语零参数即具备画廊级动态美感，LLM 仅输出有艺术意图的差量组合与符号锚点；首块流式到达（<1s）即渐进生效，协调器 diff 更新且保留用户与物理状态 |
 
 ### 1.2 “弹性”的五大设计支柱（EFX 框架核心）
 
@@ -163,89 +163,30 @@ rubato = "0.16"
 - **分镜时间轴（Timeline）**：按歌曲段落（前奏/主歌/副歌/桥段/尾奏）切换或渐变参数预设，指定过渡曲线与节拍对齐方式。
 - **歌词编排（Cues）**：在某句/某个词出现时触发特定视觉事件（例如唱到“雨”触发微雨粒子涟漪，唱到高音长音触发光线延展），或者为特定行指定排版动效。
 - **参数映射（Bindings）**：声明画面参数如何跟随实时音频与歌词信号变化，例如 `"active_ratio": "0.2 + bass * 0.5 + beat_env * 0.3"`。
+- **舞台排版（Stage Layout，v1.3 新增）**：除氛围 FX 外，LLM 还可从受控排版原语中选择歌词与信息卡的舞台构图（`gallery_center` / `editorial_left` / `minimal_bottom` / `poetic_vertical`），让整块画面成为“为这一首歌定制的智能音乐界面”，而不只是固定 UI 背后的屏保。
+
+> **借鉴 OpenAI Intelligent UI 的四条架构原则（v1.3 新增）**：
+> 1. **零参数即高级（Strong Aesthetic Defaults）**：每个内置原语都自带音乐联动默认参数——LLM 即使只写 `{"id": "bg", "type": "aurora_field"}` 不填任何 `params`，画面也已经随 `energy`/`rms`/`beat_env` 优雅呼吸。模型只需为**有艺术意图的差量**消耗 Token，既省下 40%–60% 输出 Token，又大幅降低单次生成的审美翻车率。
+> 2. **流式渐进生效（Useful While Incomplete）**：不再苦等 4–7 秒整份大 JSON 生成完毕才生效。云端采用 **NDJSON 流式顺序输出**：先吐 `theme` + `base_layers`（约 120–180 tokens，**< 1.0 秒到达**即率先平滑切换色调与材质），随后按时间顺序流式吐出 `segment` 与 `cue`，边播前奏边补全副歌和全曲编排。
+> 3. **状态保持协调器（State-Preserving Reconciler）**：当流式新指令陆续到达，或用户在流式过程中手动调了色板/亮度/暂停时，引擎协调器按 `layer.id` 做 Diff & Patch，**保留已有图层身份、粒子物理位置、弹簧动量与用户手动覆盖**，绝不重置或硬跳。
+> 4. **熟悉语法优先（Familiar Syntax for Taste）**：坚持使用预训练模型最熟悉的 JSON/NDJSON 与 JS/GLSL 数学表达式子集，不造冷门 DSL，把 LLM 推理与后续 LoRA 微调的全部容量留给“音乐审美与编排判断”。
 
 > **时间锚点原则（v1.1 新增）**：LLM **不输出任何毫秒数**，只引用本地分析已给出的符号锚点——段落 ID（`chorus#2`）、歌词行号（`line: 11`）、词（`word: "雨"`，可带出现序号）、相对拍偏移（`beat_offset: +1`）、过渡拍数（`beats: 4`）。引擎根据本地分析结果与当前歌词偏移，把锚点解析为具体时间。好处：① LLM 不必做算术（这是它的弱项）；② 用户调整歌词 offset 后所有 cue 自动跟随；③ 同一首歌的不同版本/剪辑之间，脚本更容易复用。
 
-### 4.2 场景描述协议（SceneScript v2.1，JSON DSL）
+### 4.2 场景描述协议（SceneScript v2.2，强默认 + 流式 NDJSON）
 
-一份典型歌曲的完整场景脚本大约 2–6 KB（纯文本 JSON）。v2.1 在 v2 符号锚点、色板编号与参数三分类的基础上，闭合了图层实例 ID、混合模式、意象词与 Cue 动作闭集：
+持久化落盘仍为单份完整 JSON（约 1–4 KB，得益于强默认大幅瘦身）；**云端流式传输层使用按优先级排序的 NDJSON（每行一条独立 JSON 指令，由 `ureq` 按 SSE 逐行读取并喂给协调器实时生效）**：
 
-```json
-{
-  "version": 2,
-  "theme": {
-    "surface_mode": "dark",
-    "mood": ["nocturnal", "melancholic", "expansive"],
-    "palette": {
-      "id": "film_teal_amber_03",
-      "lightness_shift": -0.04,
-      "temperature_shift": -0.10,
-      "accent_chroma_scale": 0.85
-    },
-    "lyric_style": {
-      "font_weight": 500,
-      "tracking": 0.06,
-      "enter_anim": "blur_fade_up",
-      "active_emphasis": "glow_wipe"
-    }
-  },
-  "base_layers": [
-    {
-      "id": "bg",
-      "type": "aurora_field",
-      "blend": "normal",
-      "opacity": 1.0,
-      "init": { "quality": "auto" },
-      "params": {
-        "speed": "0.06 + energy * 0.12",
-        "turbulence": "0.25 + high_mid * 0.4",
-        "brightness": "0.35 + rms * 0.5"
-      }
-    },
-    {
-      "id": "particles",
-      "type": "particle_drift",
-      "blend": "screen",
-      "opacity": 0.85,
-      "init": { "capacity": 8000, "force_mode": "curl" },
-      "params": {
-        "active_ratio": "0.25 + energy * 0.75",
-        "size": "1.5 + beat_env * 2.0",
-        "swirl": 0.3,
-        "hue_shift": "key_major * 0.2"
-      }
-    }
-  ],
-  "timeline": [
-    {
-      "segment": "intro",
-      "overrides": { "bg.speed": 0.04 },
-      "transition": { "kind": "crossfade", "beats": 4 }
-    },
-    {
-      "segment": "chorus#1",
-      "overrides": { "particles.swirl": "1.2 + bass * 2.5" },
-      "transition": { "kind": "beat_cut", "align": "downbeat" }
-    }
-  ],
-  "cues": [
-    {
-      "anchor": { "line": 11, "word": "雨", "beat_offset": 0 },
-      "action": "burst",
-      "layer": "particles",
-      "strength": 0.8,
-      "duration_beats": 4
-    },
-    {
-      "anchor": { "line": 11, "word": "雨", "beat_offset": 0 },
-      "action": "echo_word",
-      "text": "雨",
-      "strength": 0.6,
-      "duration_beats": 6
-    }
-  ]
-}
+```jsonl
+{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","melancholic"],"palette":{"id":"film_teal_amber_03","lightness_shift":-0.04,"temperature_shift":-0.10}}
+{"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"particles","type":"particle_drift","blend":"screen","init":{"force_mode":"curl"},"params":{"size":"1.5 + beat_env * 2.0"}}]}
+{"op":"segment","segment":"intro","overrides":{"bg.speed":0.04},"transition":{"kind":"crossfade","beats":4}}
+{"op":"segment","segment":"chorus#1","overrides":{"particles.swirl":"1.2 + bass * 2.5"},"transition":{"kind":"beat_cut","align":"downbeat"}}
+{"op":"cue","anchor":{"line":11,"word":"雨","beat_offset":0},"action":"burst","layer":"particles","strength":0.8,"duration_beats":4}
+{"op":"cue","anchor":{"line":11,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.6,"duration_beats":6}
 ```
+
+> 上例中 `aurora_field` **零参数即可直接渲染**（自带默认 `speed`/`turbulence`/`brightness` 音频绑定），`particles` 也只覆盖了 `force_mode` 与 `size` 两个差量字段；流式收到前两行（< 1s）时，协调器已立即点亮新画廊色调与粒子层，断流时已生效部分仍完整可用，绝不因末尾截断导致整首作废。落盘缓存时自动归并为标准单 JSON 文档（`theme` + `base_layers` + `timeline` + `cues`）。
 
 **协议语义与闭集约束（v1.2 补齐）**：
 - **图层唯一 `id` 与声明式 `overrides`**：`overrides` 与 `cues.layer` 引用 `base_layers[].id`（允许同类原语多实例无歧义）。每段 `timeline.overrides` 均视为相对于 `base_layers` 的**声明式覆盖**，离开该段自动插值回到 `base_layers` 基准值——这是 Seek 无状态求值的前提。
@@ -275,7 +216,7 @@ rubato = "0.16"
 **绝不引入 JS/Lua/Python 脚本引擎**（QuickJS 也要多吃数 MB 内存，V8 更是几十 MB 起步）。自研一个仅支持白名单变量与数学函数的栈式/RPN 微型解释器，代码量约 300–500 行，内存占用 <100 KB：
 
 - 可用变量：`time`, `dt`, `rms`, `bass`, `low_mid`, `mid`, `high_mid`, `high`, `centroid`, `beat_pulse`, `beat_env`（快起慢落节拍包络）, `beat_confidence`（节拍置信度 0..1）, `beat_phase`, `bpm_norm`, `flux`（频谱通量，非鼓点乐曲主力信号）, `energy`, `key_major`（大调倾向 0..1）, `segment_progress`, `line_progress`, `word_progress`, `lyric_line_norm` 以及 `chroma[0..11]`。
-- 可用函数：`sin`, `cos`, `abs`, `min`, `max`, `clamp`, `mix`, `smoothstep`, `pow`, `pulse`。
+- 可用函数与语法（严格取预训练模型最熟悉的 JS/GLSL 表达式子集）：`sin`, `cos`, `abs`, `min`, `max`, `clamp`, `mix`, `smoothstep`, `pow`, `pulse`（并兼容 `Math.sin` 等别名）以及三元条件运算符 `cond ? a : b`（如 `energy > 0.6 ? 1.2 : 0.4`）。
 - 每个表达式解析一次成字节码常驻，每帧执行耗时 <0.02ms（百条绑定同时跑也远低于 0.1ms）。
 - **资源与安全上限**：表达式源码 ≤ 256 字符、AST 深度 ≤ 16、字节码 ≤ 128 条；除零、`pow` 负底数、`NaN/Inf` 在求值后一律替换为该参数默认值并钳制，绝不把非有限数送进 GPU。
 - 输出结果**按参数声明的平滑策略**进入平滑器（不再“一律弹簧”，以免吃掉节拍冲击感）：
@@ -303,7 +244,9 @@ rubato = "0.16"
 | Slot 4 定调与安全 | `film_grain_vignette` | dark / light | 极微弱胶片噪点 + 8-bit 误差抖动（消除暗部色带 banding）+ 柔和暗角 |
 | Slot 5 前景文字 | `lyric_kinetic` | dark / light | 歌词动态排版：逐字模糊淡入、字距呼吸、逐字渐变涂抹（消费 `word_progress`），含背景对比度保护 |
 
-> **为什么默认不让 LLM 直接写 WGSL？** WGSL 运行时编译（naga → DXIL）首次编译一个复杂着色器可能要 200ms–2s，且容易触发 GPU TDR 或编译错误。内置原语全部在**启动后后台按使用概率依次预编译并走驱动/wgpu PipelineCache**，切歌换效果只需切换 BindGroup 参数（<0.05ms），真正零卡顿。可以给高级用户留一个“实验沙盒”开关允许自定义 WGSL，但放二级菜单并默认关闭。
+> **为什么默认不让 LLM 直接写 WGSL？** WGSL 运行时编译（naga → DXIL）首次编译一个复杂着色器可能要 200ms–2s，且容易触发 GPU TDR 或编译错误。内置原语全部在**启动后后台按使用概率依次预编译并走驱动/wgpu PipelineCache**，切歌换效果只需切换 BindGroup 参数（<0.05ms），真正零卡顿。
+>
+> **原语热扩展包与共享 Token 逃生口（v1.3 新增）**：参考 Intelligent UI 的“组件库独立更新 + 共享样式逃生口”设计：① 支持从 `primitives/` 目录加载社区或官方扩展原语包（`manifest.toml` + `.wgsl` + 强审美默认参数），新增/精修视觉原语不必重新发布整个 `luma.exe`；② 二级菜单中默认关闭的“实验 WGSL 逃生口”自动注入 Luma 统一的色板 Design Tokens 与音频 Uniform，且输出仍强制流经 Slot 4 AgX Tone Mapping 与 GPU 闪烁限制器，保证画廊视觉融合与感官安全。
 
 ### 4.5 固定 6 槽位 HDR 渲染管线与统一 DisplayList（v1.2 新增）
 
@@ -360,11 +303,12 @@ t = 30 ms      分析未命中 → Analysis 线程启动「快速通道」：独
                （目标 ≤300ms，受 CPU 与编码格式影响，以 M0 实测为准）
 t ≤ 300 ms     快速通道完成 → 舞台切换为离线轨驱动（节拍与可闻声音精确对齐，无鼓点曲目自动转流式驱动）
 t = 1.5 s      防抖窗口通过（play_epoch 未变化）→ 启动「精分析通道」（≤500 帧自相似矩阵 + 歌词聚类分段 + 调性）
-               → 写入分析缓存 → 组装 Prompt 发给云端 LLM（或拉起本地 LLM 边车）
-1.5 ~ 5 s      期间持续播放本地规则导演画面（已与节拍、能量与封面色联动）
-4 ~ 7 s        LLM JSON 返回 → 校验 + 锚点解析通过 → 写入磁盘缓存；若 play_epoch 仍匹配当前曲目，
-               则以 2.0s OKLab 色彩 + 分策略平滑器在小节首拍对齐切入 LLM 精编场景
-               （若用户中途已切歌，仅写缓存不污染当前舞台，不浪费已消耗 Token）
+               → 写入分析缓存 → 发起流式 SSE 请求（NDJSON 顺序下发）
+t ≈ 2.2~3.0 s  流式第 1–2 行（theme + base_layers，仅 ~150 tokens）率先到达 → Sanitizer 逐行放行
+               → **State-Preserving Reconciler 立即渐进切换画廊色调、舞台排版与主原语**（无需等全曲生成完！）
+3.0 ~ 5.5 s    后续 `segment` 与 `cue` 行陆续流式到达 → Reconciler 按 layer.id 无感热补丁注入，
+               保留已有粒子物理位置、弹簧动量及用户中途手动微调，流毕归并写入本地场景缓存
+               （若用户中途已切歌，后台消费完或丢弃，已完整结果写缓存但不污染当前舞台）
 ```
 
 ### 5.3 缓存与预生成策略（把成本与延迟压到零）
@@ -565,7 +509,7 @@ t = 1.5 s      防抖窗口通过（play_epoch 未变化）→ 启动「精分�
 
 - **模糊测试**：`cargo-fuzz` 覆盖 SceneScript 反序列化 + Sanitizer、Binding VM 编译与求值、LRC/CUE 解析器（含畸形编码），纳入 CI 夜间任务。
 - **确定性回放**：SignalBus 可录制为 `.sigrec`（离线轨 + 实时轨 + 歌词时钟），配合固定随机种子离屏渲染关键帧，用感知哈希做视觉回归对比。
-- **黄金测试**：用一组“脏 JSON”样本（未知字段、越界数值、坏表达式、无效锚点、超大 capacity）测试 Sanitizer，输出与快照比对。
+- **黄金测试与自动化红队测试（v1.3 增强）**：用一组“脏 JSON / 截断 NDJSON”样本测试 Sanitizer 与 Reconciler；并引入自动化对抗红队测试套件（含提示注入恶意歌词、伪造 `echo_word` 刷屏、试图通过高频 `burst` 绕过闪烁限制的载荷），验证任何恶意或失控 LLM 输出都无法破坏安全护栏。
 - **静态约束**：`clippy::unwrap_used = deny`；在调试构建中用 `assert_no_alloc` 检测音频回调路径上的堆分配。
 - **诊断**：panic hook 写本地日志 + minidump（不上传）；F3 HUD 显示 underrun 计数、可闻时间偏差、闪烁限制器触发次数。
 - **发布**：exe 做代码签名（否则 SmartScreen 会拦截“未知发布者”，绿色单 exe 尤其如此）；不常驻更新器，但提供“检查更新”按钮（仅在用户点击时请求一次版本清单）。
@@ -602,6 +546,15 @@ t = 1.5 s      防抖窗口通过（play_epoch 未变化）→ 启动「精分�
 ---
 
 ## 14. 修订记录
+
+### v1.3（2026-12-29，融合 OpenAI Intelligent UI 架构思想）
+
+| 类别 | 修订内容 | 涉及章节 |
+| --- | --- | --- |
+| 强默认与省 Token | 引入“零参数即高级（Zero-Prop Aesthetic Defaults）”，每个原语自带音乐联动默认绑定，LLM 只需输出差量覆盖，单曲输出 Token 再省 40%–60% | 1.1、4.1、4.2 |
+| 流式渐进与协调器 | SceneScript v2.2 采用优先级排序的 **NDJSON 流式传输**（`theme`+`layers` 首包 <1s 即生效，断流仍保留已生效部分）；引入 **State-Preserving Reconciler** 按 `layer.id` 做 Diff & Patch，流式增量更新时保留粒子动量与用户手动微调 | 1.1、4.1、4.2、5.2 |
+| 智能舞台排版 | 新增 `stage_layout` 受控排版原语（`gallery_center` / `editorial_left` / `minimal_bottom` / `poetic_vertical`），让 LLM 统筹氛围 FX 与歌词舞台构图 | 4.1、4.2 |
+| 熟悉语法与扩展性 | Binding VM 补齐三元条件 `?:` 与 `Math.*` 别名贴合预训练熟悉度；新增 `primitives/` 原语包热加载机制与自动注入 Design Tokens/安全管线的实验 WGSL 逃生口；补充自动化对抗红队测试 | 4.3、4.4、11 |
 
 ### v1.2（2026-12-29，工程落地深化）
 

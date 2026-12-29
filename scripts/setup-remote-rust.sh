@@ -27,6 +27,10 @@ if [[ -n "$PROXY_URL" ]]; then
 fi
 
 echo "==> [1/5] 检查基础编译工具 (clang, lld, llvm, rsync, pkg-config)..."
+if [[ -d "$HOME/rust-llvm/bin" ]]; then
+  export PATH="$HOME/rust-llvm/bin:$PATH"
+fi
+
 MISSING_PKGS=()
 command -v clang >/dev/null 2>&1 || MISSING_PKGS+=(clang)
 command -v lld-link >/dev/null 2>&1 || MISSING_PKGS+=(lld)
@@ -35,11 +39,20 @@ command -v rsync >/dev/null 2>&1 || MISSING_PKGS+=(rsync)
 command -v pkg-config >/dev/null 2>&1 || MISSING_PKGS+=(pkg-config)
 
 if [[ ${#MISSING_PKGS[@]} -gt 0 ]]; then
-  echo "    需要安装: ${MISSING_PKGS[*]}（可能需要输入 sudo 密码）"
-  sudo apt-get update
-  sudo apt-get install -y "${MISSING_PKGS[@]}"
+  if sudo -n true 2>/dev/null || [[ -t 0 ]]; then
+    echo "    通过 apt 安装: ${MISSING_PKGS[*]}（可能需要输入 sudo 密码）"
+    sudo apt-get update
+    sudo apt-get install -y "${MISSING_PKGS[@]}"
+  elif [[ -x "$HOME/miniconda3/bin/conda" ]]; then
+    echo "    无交互式 sudo，改用独立 conda-forge 环境 ~/rust-llvm 安装 clang/lld/llvm-tools..."
+    "$HOME/miniconda3/bin/conda" create -y -p "$HOME/rust-llvm" --override-channels -c conda-forge clang lld llvm-tools
+    export PATH="$HOME/rust-llvm/bin:$PATH"
+  else
+    echo "缺少工具: ${MISSING_PKGS[*]}，请在交互终端执行 sudo apt install -y ${MISSING_PKGS[*]}" >&2
+    exit 1
+  fi
 else
-  echo "    基础工具已齐全，跳过 apt。"
+  echo "    基础工具已齐全，跳过安装。"
 fi
 
 echo "==> [2/5] 检查/安装 Rust 工具链（rsproxy.cn 国内镜像）..."

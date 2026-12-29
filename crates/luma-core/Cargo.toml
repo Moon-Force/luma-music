@@ -1,0 +1,13 @@
+[package]
+name = "luma-core"
+version = "0.1.0-m0"
+edition = "2021"
+description = "Platform-independent DSP, audio analysis, smoothing, and OKLab color core for Luma Music"
+license-file = "../../LICENSE"
+
+[dependencies]
+rustfft = "6.2"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "warn"
