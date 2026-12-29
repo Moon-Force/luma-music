@@ -36,7 +36,7 @@ pub use dsp::{
 pub use governor::{QualityTier, ResourceGovernor};
 pub use library::{LibraryIndex, PlayMode, PlayQueue, TrackEntry};
 pub use lyrics::{decode_cjk_bytes, is_credit_line, parse_lrc, LyricLine, LyricsDoc, WordTiming};
-pub use motif::{detect_lyric_motif, VisualMotif};
+pub use motif::{detect_lyric_motif, detect_lyric_motifs_multi, VisualMotif};
 pub use palettes::{
     adjust_oklab, extract_cover_accent_and_palette, find_palette, lerp_oklab,
     linear_srgb_to_oklab, linear_to_srgb_u8, oklab_to_linear_srgb, palette_by_mood,

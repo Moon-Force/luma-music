@@ -86,11 +86,20 @@ fn parse_rg_db(s: &str) -> Option<f32> {
 }
 
 pub fn read_track_entry(path: &Path) -> Option<TrackEntry> {
-    let fallback_title = path
+    let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("Unknown Track")
-        .to_string();
+        .trim();
+    // 剥离无标签音频文件名前导曲目编号（如 "01 - 晴天.wav" -> "晴天"）
+    let stripped_stem = raw_stem
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['.', '-', '_', ' ', '　']);
+    let fallback_title = if stripped_stem.is_empty() {
+        raw_stem.to_string()
+    } else {
+        stripped_stem.to_string()
+    };
     let format_label = path
         .extension()
         .and_then(|e| e.to_str())
@@ -287,29 +296,121 @@ fn collect_media_files(path: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// 歌词匹配优先级：同目录同名 `.lrc` > 音频内嵌标签（USLT/LYRICS）> 空。
-pub fn load_lyrics_for_track(track: &TrackEntry, onsets_ms: &[u64]) -> (LyricsDoc, String) {
-    // 1. 同目录同名 .lrc
-    let lrc_path = track.path.with_extension("lrc");
-    if let Ok(bytes) = fs::read(&lrc_path) {
-        let raw = decode_cjk_bytes(&bytes);
-        return (parse_lrc(&raw, track.duration_ms, onsets_ms), raw);
+fn normalize_lyric_stem(s: &str) -> String {
+    let trimmed = s.trim();
+    // 剥离常见音轨前缀如 "01. "、"01 - "、"01_"
+    let stripped = trimmed
+        .trim_start_matches(|c: char| c.is_ascii_digit())
+        .trim_start_matches(['.', '-', '_', ' ', '　']);
+    let src = if stripped.is_empty() { trimmed } else { stripped };
+    src.chars()
+        .filter(|c| !c.is_whitespace() && !matches!(c, '-' | '_' | '.' | '(' | ')' | '[' | ']' | '（' | '）' | '【' | '】'))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+fn try_read_lyric_file(path: &Path, duration_ms: u64, onsets_ms: &[u64]) -> Option<(LyricsDoc, String)> {
+    let bytes = fs::read(path).ok()?;
+    let raw = decode_cjk_bytes(&bytes);
+    let doc = parse_lrc(&raw, duration_ms, onsets_ms);
+    if !doc.lines.is_empty() {
+        Some((doc, raw))
+    } else {
+        None
     }
-    // 2. 同目录按曲名匹配 .lrc（适配 CUE 分轨）
-    if let Some(dir) = track.path.parent() {
-        let named = dir.join(format!("{}.lrc", track.title));
-        if let Ok(bytes) = fs::read(&named) {
-            let raw = decode_cjk_bytes(&bytes);
-            return (parse_lrc(&raw, track.duration_ms, onsets_ms), raw);
+}
+
+/// 歌词匹配优先级：
+/// 1. 同目录同名 `.lrc` / `.srt` / `.txt`
+/// 2. 同目录及 `lyrics/` / `lrc/` 子目录下按曲名 / `歌手 - 曲名` / 去序号模糊匹配
+/// 3. 音频所有内嵌标签（遍历全部 tag，兼容 ID3v2 USLT / Vorbis LYRICS / UNSYNCEDLYRICS / MP4 ©lyr）
+pub fn load_lyrics_for_track(track: &TrackEntry, onsets_ms: &[u64]) -> (LyricsDoc, String) {
+    // 1. 同目录同名 .lrc / .srt / .txt
+    for ext in ["lrc", "LRC", "srt", "txt"] {
+        let cand = track.path.with_extension(ext);
+        if let Some(found) = try_read_lyric_file(&cand, track.duration_ms, onsets_ms) {
+            return found;
         }
     }
-    // 3. 内嵌标签
+
+    // 2. 同目录及 lyrics/ lrc/ 子目录精准 + 模糊匹配
+    if let Some(dir) = track.path.parent() {
+        let search_dirs = [dir.to_path_buf(), dir.join("lyrics"), dir.join("lrc"), dir.join("Lyrics")];
+        let exact_names = [
+            format!("{}.lrc", track.title),
+            format!("{} - {}.lrc", track.artist, track.title),
+            format!("{} - {}.lrc", track.title, track.artist),
+            format!("{}.srt", track.title),
+        ];
+        for sdir in &search_dirs {
+            if !sdir.is_dir() {
+                continue;
+            }
+            for name in &exact_names {
+                if let Some(found) = try_read_lyric_file(&sdir.join(name), track.duration_ms, onsets_ms) {
+                    return found;
+                }
+            }
+        }
+        // 模糊归一化匹配（自动忽略前导曲目序号如 "01 - 晴天.mp3" 匹配 "周杰伦 - 晴天.lrc"）
+        let norm_title = normalize_lyric_stem(&track.title);
+        let norm_stem = track
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .map(normalize_lyric_stem)
+            .unwrap_or_default();
+        if !norm_title.is_empty() || !norm_stem.is_empty() {
+            for sdir in &search_dirs {
+                let Ok(rd) = fs::read_dir(sdir) else { continue };
+                for entry in rd.flatten() {
+                    let p = entry.path();
+                    let is_lyr = p
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| matches!(e.to_ascii_lowercase().as_str(), "lrc" | "srt"))
+                        .unwrap_or(false);
+                    if !is_lyr {
+                        continue;
+                    }
+                    let fnorm = p
+                        .file_stem()
+                        .and_then(|s| s.to_str())
+                        .map(normalize_lyric_stem)
+                        .unwrap_or_default();
+                    if fnorm.is_empty() {
+                        continue;
+                    }
+                    let matched = (!norm_stem.is_empty() && (fnorm == norm_stem || fnorm.contains(&norm_stem)))
+                        || (norm_title.chars().count() >= 2 && (fnorm == norm_title || fnorm.ends_with(&norm_title) || fnorm.starts_with(&norm_title)));
+                    if matched {
+                        if let Some(found) = try_read_lyric_file(&p, track.duration_ms, onsets_ms) {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 遍历音频全部内嵌标签（不限于 primary_tag，兼容 USLT / UNSYNCEDLYRICS / LYRICS / SYNCEDLYRICS）
     if let Ok(probe) = Probe::open(&track.path) {
         if let Ok(tf) = probe.read() {
-            if let Some(tag) = tf.primary_tag().or_else(|| tf.first_tag()) {
+            for tag in tf.tags() {
                 if let Some(raw) = tag.get_string(&ItemKey::Lyrics) {
-                    let s = raw.to_string();
-                    return (parse_lrc(&s, track.duration_ms, onsets_ms), s);
+                    let doc = parse_lrc(raw, track.duration_ms, onsets_ms);
+                    if !doc.lines.is_empty() {
+                        return (doc, raw.to_string());
+                    }
+                }
+                for key_name in ["UNSYNCEDLYRICS", "SYNCEDLYRICS", "LYRICS", "UNSYNCED LYRICS"] {
+                    let k = ItemKey::Unknown(key_name.to_string());
+                    if let Some(raw) = tag.get_string(&k) {
+                        let doc = parse_lrc(raw, track.duration_ms, onsets_ms);
+                        if !doc.lines.is_empty() {
+                            return (doc, raw.to_string());
+                        }
+                    }
                 }
             }
         }

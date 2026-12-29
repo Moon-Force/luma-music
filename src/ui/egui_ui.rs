@@ -341,12 +341,12 @@ pub fn build_egui_frame(
         }
     }
 
-    // 3.3 舞台构图与主体交互层
+    // 3.3 舞台构图与主体交互层（始终保持左封面右歌词黄金分屏，PoeticVertical 附加诗意竖线装饰，避免 AI 右区主构图与封面控制区重叠）
     let has_lyrics = !inp.lyrics.lines.is_empty();
     let use_split = has_lyrics && w >= 720.0 && inp.scene.theme.stage_layout != StageLayout::MinimalBottom;
-    let flip_poetic = use_split && inp.scene.theme.stage_layout == StageLayout::PoeticVertical;
+    let is_poetic_accent = use_split && inp.scene.theme.stage_layout == StageLayout::PoeticVertical;
     out.split_scrim = if use_split { 0.80 } else { 0.22 };
-    out.lyrics_on_right = !flip_poetic;
+    out.lyrics_on_right = true;
 
     egui::CentralPanel::default()
         .frame(Frame::NONE)
@@ -471,7 +471,7 @@ pub fn build_egui_frame(
             let panel_w = art_base.max(300.0);
             let total_h = art_base + 24.0 + 54.0 + 36.0 + 68.0 + 44.0;
             let col_cx = if use_split {
-                if flip_poetic { w * 0.74 } else { w * 0.25 }
+                w * 0.25
             } else {
                 w * 0.50
             };
@@ -613,30 +613,34 @@ pub fn build_egui_frame(
                 ui.painter().circle_filled(Pos2::new(v_left + vol_w * v_val, vol_cy), 6.5, prog_col);
             }
 
-            // E. 右侧裸浮巨字弹簧歌词（零灰黑框，支持点击任意行跳转！）
+            // E. 右侧裸浮巨字弹簧歌词（零灰黑框，自动隐藏制作人员元信息行，支持点击任意行跳转！）
             if use_split {
-                let (lyr_x, lyr_w, lyr_align) = if flip_poetic {
-                    let x = 56.0;
-                    let rw = (w * 0.48 - 76.0).max(260.0);
+                let lyr_x = (col_cx + panel_w * 0.5 + 56.0).max(w * 0.47);
+                let lyr_w = (w - lyr_x - 56.0).max(260.0);
+                let lyr_align = egui::Align2::LEFT_TOP;
+                if is_poetic_accent {
                     ui.painter().line_segment(
-                        [Pos2::new(x + rw + 20.0, h * 0.18), Pos2::new(x + rw + 20.0, h * 0.82)],
+                        [Pos2::new(lyr_x - 24.0, h * 0.18), Pos2::new(lyr_x - 24.0, h * 0.82)],
                         Stroke::new(1.5_f32, c32(acc_rgb, 110)),
                     );
-                    (x, rw, egui::Align2::RIGHT_TOP)
-                } else {
-                    let x = (col_cx + panel_w * 0.5 + 56.0).max(w * 0.47);
-                    let rw = (w - x - 56.0).max(260.0);
-                    (x, rw, egui::Align2::LEFT_TOP)
-                };
+                }
 
                 let center_y = h * 0.44;
                 let line_step = 74.0f32;
                 let scroll = inp.lyric_scroll_pos;
                 let start_i = (scroll.floor() as isize - 4).max(0) as usize;
                 let end_i = ((scroll.ceil() as isize + 5).max(0) as usize).min(inp.lyrics.lines.len());
+                let cur_is_real = inp
+                    .active_lyric_idx
+                    .and_then(|ai| inp.lyrics.lines.get(ai))
+                    .map(|l| !l.is_credit)
+                    .unwrap_or(false);
 
                 for li in start_i..end_i {
                     let line = &inp.lyrics.lines[li];
+                    if line.is_credit && cur_is_real {
+                        continue;
+                    }
                     let dist = li as f32 - scroll;
                     let abs_d = dist.abs();
                     let extra_below = if dist > 0.4 && inp.config.show_translation {
@@ -830,6 +834,48 @@ pub fn build_egui_frame(
                                 }
                             }
                         });
+
+                        // 若当前歌曲已有 AI 歌词分镜，展示可点击跳转的分镜时间轴（实时验收每一段歌词如何驱动画面！）
+                        if !inp.scene.lyric_visuals.is_empty() && !inp.lyrics.lines.is_empty() {
+                            ui.add_space(10.0);
+                            ui.label(
+                                RichText::new(format!(
+                                    "本曲 AI 歌词分镜（{} 幕 · 点击跳至该段画面）",
+                                    inp.scene.lyric_visuals.len()
+                                ))
+                                .size(12.0)
+                                .color(fg_dim),
+                            );
+                            ui.add_space(5.0);
+                            egui::Grid::new("ai_storyboard_grid")
+                                .num_columns(2)
+                                .spacing([8.0, 6.0])
+                                .show(ui, |ui| {
+                                    for (vi, vis) in inp.scene.lyric_visuals.iter().take(8).enumerate() {
+                                        let is_cur = inp
+                                            .active_lyric_idx
+                                            .map(|li| vis.from_line <= li && li <= vis.to_line)
+                                            .unwrap_or(false);
+                                        let lbl = format!("L{}-{} {}", vis.from_line, vis.to_line, vis.title);
+                                        let mut btn = egui::Button::new(
+                                            RichText::new(lbl)
+                                                .size(12.0)
+                                                .color(if is_cur { accent } else { fg_main }),
+                                        );
+                                        if is_cur {
+                                            btn = btn.fill(accent_soft).stroke(Stroke::new(1.0_f32, accent));
+                                        }
+                                        if ui.add_sized([166.0, 28.0], btn).clicked() {
+                                            if let Some(line) = inp.lyrics.lines.get(vis.from_line) {
+                                                out.actions.push(UiAction::SeekMs(line.time_ms));
+                                            }
+                                        }
+                                        if vi % 2 == 1 {
+                                            ui.end_row();
+                                        }
+                                    }
+                                });
+                        }
 
                         ui.add_space(12.0);
                         ui.label(RichText::new("策展色板快选").size(12.0).color(fg_dim));

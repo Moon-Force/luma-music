@@ -4,7 +4,7 @@
 //! - 无论歌词唱到下雨、爱情、纸船、鲸鱼游过云海、旋转木马、老式电车还是倒转时钟，
 //!   LLM 都能现场自由组合绘制，客户端沙盒编译、套用强默认画廊审美护栏后，在 DX12 GPU 上 60FPS 丝滑呈现。
 
-use crate::motif::{detect_lyric_motif, VisualMotif};
+use crate::motif::{detect_lyric_motifs_multi, VisualMotif};
 use crate::vm::CompiledExpr;
 use serde::{Deserialize, Serialize};
 
@@ -650,13 +650,38 @@ fn sanitize_color_token(c: &str) -> String {
 }
 
 /// 0ms 本地可组合视觉保底（使用与云端 LLM 完全同一套 SVG Path + Emitter 原语，绝无双轨维护）：
-/// 在云端 DeepSeek 流式构图到达前或离线状态下，立即为常见歌词意象组合生成精致的动态矢量画面。
+/// 在云端 DeepSeek 流式构图到达前或离线状态下，立即为常见歌词意象（支持单意象及双意象叠加如“雨+爱”“雨+火”）
+/// 组合生成精致的动态矢量画面。
 pub fn compose_offline_lyric_visual(
     line_idx: usize,
     line_text: &str,
     translation: Option<&str>,
 ) -> Option<LyricVisualScene> {
-    let (motif, _) = detect_lyric_motif(line_text, translation)?;
+    let motifs = detect_lyric_motifs_multi(line_text, translation);
+    if motifs.is_empty() {
+        return None;
+    }
+    let mut titles: Vec<&str> = Vec::new();
+    let mut elements: Vec<CanvasElement> = Vec::new();
+    for (motif, _) in motifs {
+        if let Some((t, mut els)) = offline_elements_for_motif(motif) {
+            titles.push(t);
+            elements.append(&mut els);
+        }
+    }
+    if elements.is_empty() {
+        return None;
+    }
+    Some(LyricVisualScene {
+        from_line: line_idx,
+        to_line: line_idx + 1,
+        title: titles.join(" · "),
+        elements,
+        from_llm: false,
+    })
+}
+
+fn offline_elements_for_motif(motif: VisualMotif) -> Option<(&'static str, Vec<CanvasElement>)> {
     let (title, elements) = match motif {
         VisualMotif::Rain => (
             "细雨涟漪",
@@ -966,16 +991,66 @@ pub fn compose_offline_lyric_visual(
                 area: "bottom".into(),
             }],
         ),
+        VisualMotif::Leaves => (
+            "秋风落叶",
+            vec![
+                CanvasElement::Glow {
+                    x: 720.0,
+                    y: 420.0,
+                    r: 300.0,
+                    color: "amber".into(),
+                    opacity: 0.24,
+                    dx: None,
+                    dy: None,
+                    scale: Some("1.0 + energy * 0.14".into()),
+                },
+                CanvasElement::Emitter {
+                    shape: "svg_path".into(),
+                    shape_path: Some("M 0 -10 C 6 -4 8 4 0 11 C -8 4 -6 -4 0 -10 Z".into()),
+                    motion: "fall".into(),
+                    count: 42,
+                    size: 24.0,
+                    speed: 0.72,
+                    wind: -0.55,
+                    color: "amber".into(),
+                    opacity: 0.78,
+                    glow: true,
+                    area: "full".into(),
+                },
+            ],
+        ),
+        VisualMotif::Lantern => (
+            "暖灯街角",
+            vec![
+                CanvasElement::Glow {
+                    x: 760.0,
+                    y: 380.0,
+                    r: 320.0,
+                    color: "gold".into(),
+                    opacity: 0.30,
+                    dx: None,
+                    dy: None,
+                    scale: Some("1.0 + beat_env * 0.12".into()),
+                },
+                CanvasElement::Emitter {
+                    shape: "svg_path".into(),
+                    shape_path: Some("M -6 -9 L 6 -9 L 8 7 L -8 7 Z".into()),
+                    motion: "rise".into(),
+                    count: 24,
+                    size: 22.0,
+                    speed: 0.42,
+                    wind: 0.06,
+                    color: "gold".into(),
+                    opacity: 0.74,
+                    glow: true,
+                    area: "full".into(),
+                },
+            ],
+        ),
         VisualMotif::Ambient => return None,
     };
 
-    Some(LyricVisualScene {
-        from_line: line_idx,
-        to_line: line_idx + 1,
-        title: title.into(),
-        elements,
-        from_llm: false,
-    })
+    Some((title, elements))
 }
 
 #[cfg(test)]

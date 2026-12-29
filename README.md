@@ -16,7 +16,7 @@
 | 纯净模式（`P` / `--pure`）私有内存 / 显存 | ≤ 35 MB / 0 MB | **~31 MB / 0 MB VRAM** |
 | 沉浸模式 6 槽位线性 HDR DX12 + `egui` 硬件叠层提交耗时 | 稳定流畅 | **0.59–0.93 ms (115 FPS)** |
 | 音频实时输出欠载（Audio Underruns） | 0 | **0** |
-| `luma-core` + `luma-llm` 单元 / SVG 安全解析 / 红队测试 | 全通过 | **25/25 + 实调 `deepseek-flash` 开放式 SVG 流式通过** |
+| `luma-core` + `luma-llm` 单元 / 真实歌曲 6 曲多意象 / LRC 容错测试 | 全通过 | **27/27 + 4 首真实歌曲 100% 覆盖实调通过** |
 | `cargo xwin clippy`（`unwrap_used = "deny"`） | 0 错误 / 0 告警 | **0 错误 / 0 告警** |
 
 ---
@@ -34,7 +34,8 @@
 - **6 槽位线性 HDR DX12 + Pass 6 硬件矢量叠层**：`Rgba16Float` 极光/水墨/棱镜场景 + 20,000 GPU Compute 粒子 → 半分辨率 Bloom + 1/4 分辨率 Liquid Glass 毛玻璃模糊 → **GPU 零 Readback 闪烁限制器 (WCAG 2.3.1)** → ACES Filmic Tone Mapping → `egui-wgpu` 硬件矢量舞台与 DPI 自适应 UI 叠层。
 
 ### 3. `egui 0.31` DPI 自适应原生前端与纯净模式双引擎 (`src/ui/egui_ui.rs`, `src/win32.rs`)
-- **沉浸模式 (`egui 0.31` + `egui-winit` + `egui-wgpu`)**：自动适配 Windows 125%/150%/200% 高分屏 DPI，融合 Apple Music 与椒盐音乐排版，配备大尺寸几何矢量控制按钮（58dp 播放主钮 + 顶栏玻璃胶囊，零 Emoji 方块）、原生解析高斯封面投影、连续 Seek/音量滑块、裸浮点击跳转歌词、`ScrollArea` 待播队列抽屉与原生 Windows 中文 IME 自由创作面板（支持一键触发开放式 AI 绘画示例）。
+- **沉浸模式 (`egui 0.31` + `egui-winit` + `egui-wgpu`)**：自动适配 Windows 125%/150%/200% 高分屏 DPI，融合 Apple Music 与椒盐音乐排版，配备大尺寸几何矢量控制按钮（58dp 播放主钮 + 顶栏玻璃胶囊，零 Emoji 方块）、原生解析高斯封面投影、连续 Seek/音量滑块、裸浮点击跳转歌词、`ScrollArea` 待播队列抽屉与原生 Windows 中文 IME 自由创作面板（含**本曲 AI 歌词分镜可点击跳转时间轴**与一键开放式 AI 绘画示例）。
+- **全格式真实歌词识别**：自动识别 **UTF-16 LE/BE / UTF-8 / GBK / Big5**，兼容标准 LRC、QQ/酷狗 `[mm:ss:xx]` 冒号百分秒、网易云 `±150ms` 偏差双语与单行 `原文 / 译文`、SRT 字幕、无时间戳内嵌纯文本歌词；支持同目录及 `lyrics/` 子目录去序号模糊匹配并遍历全部内嵌音频标签，自动隐藏制作人员/平台水印噪音行。
 - **纯净模式（0 MB 显存）**：一键（`P` / `--pure`）彻底销毁 DX12 设备并回退 `cosmic-text` memmap 字体 CPU 光栅直出（~31 MB 内存 / 0 显存）；完整支持迷你桌面条、桌面歌词、`notify` 曲库监听、M3U8 导入导出、DPAPI 密钥加密、DWM 圆角、系统托盘、全局热键与便携模式。
 
 ---
@@ -79,20 +80,33 @@
 
 ---
 
-## 工程结构与远程交叉编译
+## 工程结构与零污染交叉编译（Docker 容器 / 远端 Linux）
 
 ```text
 ├── Cargo.toml                  # Workspace 根配置 + Windows 原生二进制 (luma)
 ├── crates/
-│   ├── luma-core/              # 跨平台无 GUI 纯核心（DSP/分析/歌词/CUE/曲库/色板/VM/SceneScript/治理/缓存）
+│   ├── luma-core/              # 跨平台无 GUI 纯核心（DSP/分析/歌词/CUE/曲库/色板/VM/SceneScript/Canvas IR/治理/缓存）
 │   └── luma-llm/               # 云端流式 NDJSON 导演 + 修复重试 + 专辑主题 + llama.cpp 边车 + 更新检查
-├── src/                        # Windows 原生壳（DX12 6 槽位 HDR 舞台 / DisplayList UI / 音频引擎 / Win32 集成）
+├── src/                        # Windows 原生壳（DX12 6 槽位 HDR 舞台 / egui 0.31 + SVG 矢量舞台 / 音频引擎 / Win32 集成）
+├── docker/                     # 本地零宿主机污染 Docker 交叉编译镜像定义 (Dockerfile.builder)
 ├── prototype/                  # M0 B 线 WebGL2 HDR + DeepSeek Flash 快速验证原型
-├── scripts/                    # 远程 Linux 交叉编译初始化与一键同步构建脚本
+├── scripts/                    # 本地 Docker 构建脚本 (docker-build.ps1) 与远端 Linux 交叉编译脚本 (remote-build.ps1)
 └── 动态LLM特效音乐播放器_设计方案.md  # 总体设计与弹性框架方案（v1.3）
 ```
 
-无需在本机 Windows 安装 Rust 工具链，可在远端 Linux 机器通过 `cargo-xwin` 交叉编译 Windows 原生单文件 `.exe`：
+### 方式一：本地 Docker 零污染容器编译（推荐，无需在 Windows 安装 Rust / VS / LLVM）
+
+所有工具链与编译缓存完全隔离在 Docker 镜像和命名卷中，不在本机目录生成 `target/` 垃圾：
+
+```powershell
+# 一键完成核心单元测试、Windows MSVC Clippy 检查与 Release 单文件构建（输出 dist\luma.exe）
+.\scripts\docker-build.ps1 -Test -Check -Release
+
+# 如需彻底回收磁盘空间，一键清空镜像与缓存卷（零宿主机残留）
+.\scripts\docker-build.ps1 -Clean
+```
+
+### 方式二：远端 Linux 机器交叉编译
 
 ```powershell
 # 1. 复制 scripts/remote-build.local.example.psd1 为 scripts/remote-build.local.psd1 并填写远端主机

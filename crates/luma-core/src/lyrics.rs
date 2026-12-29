@@ -1,7 +1,7 @@
 //! LRC / 增强型逐字 LRC 解析器 + 编码自动识别（UTF-8 / GBK / Big5）+ 制作人员行清洗
 //! + `[offset:]` 偏移校准 + 双语交错合并 + 无逐字时间戳估算（含间奏单字时长截断与 onset 吸附）。
 
-use encoding_rs::{BIG5, GBK, UTF_8};
+use encoding_rs::{BIG5, GBK, UTF_16BE, UTF_16LE, UTF_8};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -33,6 +33,14 @@ pub struct LyricsDoc {
 
 /// 自动识别 UTF-8（含 BOM）/ GBK / Big5 字节流为 String，解决中文老歌 LRC/CUE 乱码。
 pub fn decode_cjk_bytes(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let (s, _, _) = UTF_16LE.decode(&bytes[2..]);
+        return s.into_owned();
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let (s, _, _) = UTF_16BE.decode(&bytes[2..]);
+        return s.into_owned();
+    }
     if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
     }
@@ -54,40 +62,181 @@ pub fn is_credit_line(text: &str) -> bool {
     if trimmed.is_empty() {
         return true;
     }
+    if trimmed
+        .chars()
+        .all(|c| matches!(c, '-' | '=' | '*' | '~' | '·' | '•' | '—' | '─' | ' ' | '　'))
+    {
+        return true;
+    }
     let lower = trimmed.to_lowercase();
-    const CN_PREFIXES: [&str; 18] = [
-        "作词", "作曲", "编曲", "混音", "制作人", "词：", "曲：", "词:", "曲:",
-        "录音", "母带", "和声", "吉他", "贝斯", "鼓：", "监制", "出品", "演唱：",
+    const CN_EXACT_CONTAINS: [&str; 10] = [
+        "纯音乐",
+        "请欣赏",
+        "qq音乐",
+        "网易云音乐",
+        "酷狗音乐",
+        "酷我音乐",
+        "歌词编辑",
+        "lrc制作",
+        "制作人",
+        "版权声明",
     ];
-    for p in CN_PREFIXES {
-        if trimmed.starts_with(p) || trimmed.contains(&format!("{p}：")) || trimmed.contains(&format!("{p}:")) {
+    if CN_EXACT_CONTAINS.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const CN_ROLES: [&str; 29] = [
+        "作词", "作曲", "编曲", "混音", "制作", "词", "曲", "录音", "母带", "和声", "吉他",
+        "贝斯", "鼓", "弦乐", "钢琴", "提琴", "小提琴", "大提琴", "监制", "出品", "发行",
+        "版权", "企划", "统筹", "文案", "封面", "鸣谢", "演唱", "原唱",
+    ];
+    for role in CN_ROLES {
+        if trimmed.starts_with(&format!("{role}："))
+            || trimmed.starts_with(&format!("{role}:"))
+            || trimmed.starts_with(&format!("{role} :"))
+            || trimmed.starts_with(&format!("{role} ："))
+        {
+            return true;
+        }
+        if role.chars().count() >= 2
+            && (trimmed.starts_with(&format!("{role} "))
+                || trimmed.contains(&format!("{role}："))
+                || trimmed.contains(&format!("{role}:")))
+        {
             return true;
         }
     }
-    const EN_PREFIXES: [&str; 10] = [
-        "lyrics by", "composed by", "arranged by", "produced by", "mixed by",
-        "mastered by", "vocal:", "lyricist:", "composer:", "arranger:",
+    const EN_PREFIXES: [&str; 16] = [
+        "lyrics by",
+        "composed by",
+        "arranged by",
+        "produced by",
+        "mixed by",
+        "mastered by",
+        "written by",
+        "music by",
+        "vocal:",
+        "lyricist:",
+        "composer:",
+        "arranger:",
+        "op:",
+        "sp:",
+        "op：",
+        "sp：",
     ];
     EN_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
+fn parse_frac_ms(frac: &str) -> Option<u64> {
+    let digits: String = frac.trim().chars().take_while(|c| c.is_ascii_digit()).collect();
+    match digits.len() {
+        0 => Some(0),
+        1 => digits.parse::<u64>().ok().map(|v| v * 100),
+        2 => digits.parse::<u64>().ok().map(|v| v * 10),
+        _ => digits[..3].parse::<u64>().ok(),
+    }
+}
+
 fn parse_timestamp_ms(tag: &str) -> Option<u64> {
-    let (min_s, sec_s) = tag.split_once(':')?;
-    let mins: u64 = min_s.trim().parse().ok()?;
-    let (sec_whole, frac_ms) = if let Some((s, f)) = sec_s.split_once('.') {
-        let sw: u64 = s.trim().parse().ok()?;
-        let f_trim = f.trim();
-        let fm = match f_trim.len() {
-            0 => 0,
-            1 => f_trim.parse::<u64>().ok()? * 100,
-            2 => f_trim.parse::<u64>().ok()? * 10,
-            _ => f_trim[..3].parse::<u64>().ok()?,
-        };
-        (sw, fm)
-    } else {
-        (sec_s.trim().parse().ok()?, 0)
-    };
-    Some(mins * 60_000 + sec_whole * 1000 + frac_ms)
+    let clean = tag.trim();
+    let parts: Vec<&str> = clean.split(':').collect();
+    match parts.len() {
+        2 => {
+            let mins: u64 = parts[0].trim().parse().ok()?;
+            let sec_part = parts[1].trim();
+            let (sec_whole, frac_ms) =
+                if let Some((s, f)) = sec_part.split_once('.').or_else(|| sec_part.split_once(',')) {
+                    (s.trim().parse::<u64>().ok()?, parse_frac_ms(f)?)
+                } else {
+                    (sec_part.parse::<u64>().ok()?, 0)
+                };
+            Some(mins * 60_000 + sec_whole * 1000 + frac_ms)
+        }
+        3 => {
+            let p0 = parts[0].trim();
+            let p1 = parts[1].trim();
+            let p2 = parts[2].trim();
+            if p2.contains('.') || p2.contains(',') {
+                let hrs: u64 = p0.parse().ok()?;
+                let mins: u64 = p1.parse().ok()?;
+                let (s, f) = p2.split_once('.').or_else(|| p2.split_once(','))?;
+                let secs: u64 = s.trim().parse().ok()?;
+                let fm = parse_frac_ms(f)?;
+                return Some(hrs * 3_600_000 + mins * 60_000 + secs * 1000 + fm);
+            }
+            let a: u64 = p0.parse().ok()?;
+            let b: u64 = p1.parse().ok()?;
+            if b < 60 && p2.len() <= 3 {
+                let fm = parse_frac_ms(p2)?;
+                return Some(a * 60_000 + b * 1000 + fm);
+            }
+            let c: u64 = p2.parse().ok()?;
+            Some(a * 3_600_000 + b * 60_000 + c * 1000)
+        }
+        _ => None,
+    }
+}
+
+fn has_cjk(s: &str) -> bool {
+    s.chars().any(|c| ('\u{4E00}'..='\u{9FFF}').contains(&c))
+}
+
+fn has_non_cjk_script(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_ascii_alphabetic()
+            || ('\u{3040}'..='\u{30FF}').contains(&c)
+            || ('\u{AC00}'..='\u{D7AF}').contains(&c)
+    })
+}
+
+fn split_inline_bilingual(line: &str) -> (String, Option<String>) {
+    for sep in [" / ", " ｜ ", " | ", "／"] {
+        if let Some((left, right)) = line.split_once(sep) {
+            let l = left.trim();
+            let r = right.trim();
+            if !l.is_empty()
+                && !r.is_empty()
+                && ((has_non_cjk_script(l) && has_cjk(r)) || (has_cjk(l) && has_non_cjk_script(r)))
+            {
+                return (l.to_string(), Some(r.to_string()));
+            }
+        }
+    }
+    (line.to_string(), None)
+}
+
+fn parse_srt_entries(raw_text: &str) -> Vec<(u64, String, Vec<WordTiming>)> {
+    let mut out = Vec::new();
+    let mut cur_ts: Option<u64> = None;
+    let mut cur_lines: Vec<String> = Vec::new();
+
+    for raw_line in raw_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            if let Some(ts) = cur_ts.take() {
+                if !cur_lines.is_empty() {
+                    out.push((ts, cur_lines.join(" / "), Vec::new()));
+                    cur_lines.clear();
+                }
+            }
+            continue;
+        }
+        if let Some((start_part, _)) = line.split_once("-->") {
+            if let Some(ts) = parse_timestamp_ms(start_part) {
+                cur_ts = Some(ts);
+                cur_lines.clear();
+                continue;
+            }
+        }
+        if cur_ts.is_some() {
+            cur_lines.push(line.to_string());
+        }
+    }
+    if let Some(ts) = cur_ts {
+        if !cur_lines.is_empty() {
+            out.push((ts, cur_lines.join(" / "), Vec::new()));
+        }
+    }
+    out
 }
 
 /// 解析增强型逐字标签 `<mm:ss.xx>词`。
@@ -189,6 +338,27 @@ pub fn parse_lrc(raw_text: &str, duration_ms: u64, onsets_ms: &[u64]) -> LyricsD
         }
     }
 
+    if entries.is_empty() && raw_text.contains("-->") {
+        entries = parse_srt_entries(raw_text);
+    }
+    if entries.is_empty() {
+        let plain_lines: Vec<String> = raw_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !(l.starts_with('[') && l.ends_with(']')))
+            .map(String::from)
+            .collect();
+        if plain_lines.len() >= 2 {
+            let eff_dur = duration_ms.max((plain_lines.len() as u64) * 3500);
+            let start_pad = (eff_dur as f64 * 0.05) as u64;
+            let usable = (eff_dur as f64 * 0.90) as u64;
+            let step = (usable / plain_lines.len().max(1) as u64).max(1500);
+            for (i, text) in plain_lines.into_iter().enumerate() {
+                entries.push((start_pad + i as u64 * step, text, Vec::new()));
+            }
+        }
+    }
+
     entries.sort_by_key(|e| e.0);
 
     // 合并相同时间戳的双语行（原文 + 译文）
@@ -196,15 +366,31 @@ pub fn parse_lrc(raw_text: &str, duration_ms: u64, onsets_ms: &[u64]) -> LyricsD
     let mut has_translation = false;
     let mut has_word_timings = false;
 
-    for (ts, text, words) in entries {
-        if let Some(last) = merged.last_mut() {
-            if last.time_ms == ts && last.translation.is_none() && last.text != text {
-                last.translation = Some(text);
-                has_translation = true;
-                continue;
+    for (ts, raw_line_text, words) in entries {
+        let (text, inline_tr) = split_inline_bilingual(&raw_line_text);
+        if inline_tr.is_none() {
+            if let Some(last) = merged.last_mut() {
+                let near_same = ts.abs_diff(last.time_ms) <= 150;
+                if near_same
+                    && last.translation.is_none()
+                    && !last.is_credit
+                    && !is_credit_line(&text)
+                    && last.text != text
+                {
+                    last.translation = Some(text);
+                    has_translation = true;
+                    continue;
+                }
             }
         }
-        let is_credit = is_credit_line(&text);
+        let is_title_banner = merged.is_empty()
+            && ts <= 3000
+            && text.contains(" - ")
+            && text.chars().count() <= 36;
+        let is_credit = is_credit_line(&text) || is_title_banner;
+        if inline_tr.is_some() {
+            has_translation = true;
+        }
         if !words.is_empty() {
             has_word_timings = true;
         }
@@ -213,7 +399,7 @@ pub fn parse_lrc(raw_text: &str, duration_ms: u64, onsets_ms: &[u64]) -> LyricsD
             time_ms: ts,
             end_ms: ts + 4000,
             text,
-            translation: None,
+            translation: inline_tr,
             is_credit,
             words,
         });
@@ -357,11 +543,58 @@ impl LyricsDoc {
             .map(|l| (l.index, l.time_ms, l.text.as_str()))
             .collect()
     }
+
+    /// 供 LLM 使用的完整双语歌词列表（保留原文 + 中文译文，显著提升英/日/韩歌词语义理解）。
+    pub fn clean_lines_rich(&self) -> Vec<(usize, u64, &str, Option<&str>)> {
+        self.lines
+            .iter()
+            .filter(|l| !l.is_credit)
+            .map(|l| (l.index, l.time_ms, l.text.as_str(), l.translation.as_deref()))
+            .collect()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_real_world_netease_qq_colon_utf16_bilingual_and_srt() {
+        let messy_lrc = "\
+[00:00:00]周杰伦 - 晴天
+[00:01.00]词：周杰伦
+[00:02.00]弦乐：国际首席爱乐乐团
+[00:03.00]OP：杰威尔音乐
+[00:12:34]故事的小黄花 从出生那年就飘着
+[00:25.10]I set fire to the rain
+[00:25.14]我在雨中燃起烈火
+[00:38.00]夜に駆ける / 奔向夜晚
+";
+        let doc = parse_lrc(messy_lrc, 240_000, &[]);
+        let clean = doc.clean_lines_rich();
+        assert_eq!(clean.len(), 3, "应精确过滤 4 条标题/制作人员行，保留 3 条真实歌词");
+        assert_eq!(clean[0].1, 12_340);
+        assert!(clean[0].2.contains("小黄花"));
+        assert_eq!(clean[1].3, Some("我在雨中燃起烈火"));
+        assert_eq!(clean[2].2, "夜に駆ける");
+        assert_eq!(clean[2].3, Some("奔向夜晚"));
+
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for cu in "[00:10.00]天青色等烟雨".encode_utf16() {
+            utf16.extend_from_slice(&cu.to_le_bytes());
+        }
+        assert!(decode_cjk_bytes(&utf16).contains("天青色等烟雨"));
+
+        let srt = "1\n00:00:08,500 --> 00:00:12,000\n夜空中最亮的星\n\n2\n00:00:14,000 --> 00:00:18,000\n能否听清\n";
+        let srt_doc = parse_lrc(srt, 180_000, &[]);
+        assert_eq!(srt_doc.lines.len(), 2);
+        assert_eq!(srt_doc.lines[0].time_ms, 8500);
+
+        let plain = "和我在成都的街头走一走\n直到所有的灯都熄灭了也不停留\n你会挽着我的衣袖\n";
+        let plain_doc = parse_lrc(plain, 210_000, &[]);
+        assert_eq!(plain_doc.lines.len(), 3);
+        assert!(plain_doc.lines[1].time_ms > plain_doc.lines[0].time_ms);
+    }
 
     #[test]
     fn parses_bilingual_enhanced_lrc_and_filters_credits() {

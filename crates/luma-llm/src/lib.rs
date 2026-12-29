@@ -69,7 +69,7 @@ where
         "stream": true,
         "stream_options": { "include_usage": true },
         "temperature": 0.65,
-        "max_tokens": 2400,
+        "max_tokens": 4096,
         "messages": [
             { "role": "system", "content": STATIC_SYSTEM_PROMPT },
             { "role": "user", "content": user_prompt }
@@ -564,5 +564,178 @@ mod tests {
         });
         assert!(res.is_ok(), "stream failed: {res:?}");
         assert!(rec.report.accepted_ops >= 3, "too few ops: {:?}", rec.report);
+    }
+
+    #[test]
+    #[ignore = "requires DEEPSEEK_API_KEY env var"]
+    fn live_deepseek_real_song_storyboard_benchmark() {
+        let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        let cfg = CloudDirectorConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: key,
+            model: "deepseek-flash".into(),
+            disable_thinking: true,
+            timeout_secs: 25,
+        };
+
+        let songs: [(&str, &str, &str, &str); 3] = [
+            (
+                "晴天",
+                "周杰伦",
+                "Pop Ballad",
+                "\
+[00:00:00]周杰伦 - 晴天
+[00:01.00]词：周杰伦
+[00:02.00]曲：周杰伦
+[00:03.00]编曲：周杰伦
+[00:10:20]故事的小黄花 从出生那年就飘着
+[00:16:40]童年的荡秋千 随记忆一直晃到现在
+[00:24:00]吹着前奏望着天空 我想起花瓣试着掉落
+[00:32:00]为你翘课的那一天 花落的那一天
+[00:40:00]教室的那一间 我怎么看不见
+[00:48:00]消失的下雨天 我好想再淋一遍
+[00:56:00]没想到失去的勇气我还留着
+[01:04:00]刮风这天 我试过握着你手
+[01:12:00]但偏偏 雨渐渐 大到我看你不见
+[01:20:00]还要多久 我才能在你身边
+[01:28:00]等到放晴的那天 也许我会比较好一点
+[01:36:00]从前从前 有个人爱你很久
+[01:44:00]但偏偏 风渐渐 把距离吹得好远
+[01:52:00]好不容易 又能再多爱一天
+[02:00:00]但故事的最后 你好像还是说了拜拜
+",
+            ),
+            (
+                "青花瓷",
+                "周杰伦",
+                "Chinese Traditional Pop",
+                "\
+[00:00.00]词：方文山
+[00:01.00]曲：周杰伦
+[00:12.00]素胚勾勒出青花笔锋浓转淡
+[00:18.00]瓶身描绘的牡丹一如你初妆
+[00:24.00]冉冉檀香透过窗心事我了然
+[00:30.00]宣纸上走笔至此搁一半
+[00:38.00]天青色等烟雨 而我在等你
+[00:44.00]炊烟袅袅升起 隔江千万里
+[00:50.00]在瓶底书汉隶仿前朝的飘逸
+[00:56.00]就当我为遇见你伏笔
+[01:04.00]天青色等烟雨 而我在等你
+[01:10.00]月色被打捞起 晕开了结局
+[01:16.00]如传世的青花瓷自顾自美丽
+[01:22.00]你眼带笑意
+[01:30.00]色白花青的锦鲤跃然于碗底
+[01:36.00]临摹宋体落款时却惦记着你
+[01:42.00]帘外芭蕉惹骤雨门环惹铜绿
+[01:48.00]而我路过那江南小镇惹了你
+",
+            ),
+            (
+                "Set Fire to the Rain",
+                "Adele",
+                "Soul Pop",
+                "\
+[00:05.00]I let it fall, my heart
+[00:05.04]我任由我的心坠落
+[00:12.00]And as it fell, you rose to claim it
+[00:12.03]当它坠落时 你现身将它拾起
+[00:19.00]It was dark and I was over
+[00:19.05]四周一片漆黑 我已精疲力竭
+[00:26.00]Until you kissed my lips and you saved me
+[00:26.02]直到你吻上我的双唇将我拯救
+[00:35.00]But there's a side to you that I never knew
+[00:35.03]但你有我从未了解的一面
+[00:44.00]But I set fire to the rain
+[00:44.04]而我在雨中燃起烈火
+[00:50.00]Watched it pour as I touched your face
+[00:50.02]轻抚你的脸庞 看着大雨倾盆而下
+[00:56.00]Well, it burned while I cried
+[00:56.03]当我哭泣时 火焰熊熊燃烧
+[01:02.00]Cause I heard it screaming out your name
+[01:02.04]因我听见它在呼喊你的名字
+",
+            ),
+        ];
+
+        for (title, artist, genre, raw_lrc) in songs {
+            let lyrics = parse_lrc(raw_lrc, 160_000, &[]);
+            let clean = lyrics.clean_lines_rich();
+            let ana = analyze_mono_pcm(title.into(), &vec![0.05; 11025 * 20], 11025, &[]);
+            let track = TrackEntry {
+                track_id: format!("bench-{title}"),
+                path: PathBuf::from(format!("{title}.flac")),
+                title: title.into(),
+                artist: artist.into(),
+                album: String::new(),
+                album_artist: None,
+                year: None,
+                genre: Some(genre.into()),
+                duration_ms: 160_000,
+                sample_rate: 44100,
+                channels: 2,
+                format_label: "FLAC".into(),
+                cue_start_ms: None,
+                cue_end_ms: None,
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
+            };
+            let prompt = luma_core::build_dynamic_user_prompt(
+                &track,
+                &ana,
+                &lyrics,
+                PrivacyMode::Full,
+                None,
+                None,
+                None,
+            );
+            let baseline = luma_core::generate_local_rule_scene(&track, &ana, &lyrics, None, false);
+            let ctx = SanitizeContext::from_track(&ana, &lyrics, 4000);
+            let mut rec = SceneReconciler::new(baseline);
+            let res = match stream_ndjson_direct(&cfg, &prompt, |line| {
+                rec.apply_ndjson_line(line, &ctx);
+            }) {
+                Ok(r) => r,
+                Err(e) => panic!("live stream failed for {title}: {e}"),
+            };
+
+            let covered = clean
+                .iter()
+                .filter(|(idx, _, _, _)| {
+                    rec.scene
+                        .lyric_visuals
+                        .iter()
+                        .any(|v| v.from_line <= *idx && *idx <= v.to_line)
+                })
+                .count();
+            let cov_pct = covered as f32 / clean.len().max(1) as f32 * 100.0;
+            let storyboard: Vec<String> = rec
+                .scene
+                .lyric_visuals
+                .iter()
+                .map(|v| format!("L{}-{}「{}」({}el)", v.from_line, v.to_line, v.title, v.elements.len()))
+                .collect();
+            println!(
+                "[BENCH] 《{title}》({artist}) | lines={} | scenes={} | coverage={cov_pct:.0}% | ttfb={}ms | total={}ms | cache={} | storyboard={storyboard:?}",
+                clean.len(),
+                rec.scene.lyric_visuals.len(),
+                res.usage.ttfb_ms,
+                res.usage.total_ms,
+                res.usage.cached_tokens,
+            );
+            assert!(
+                rec.scene.lyric_visuals.len() >= 3,
+                "《{title}》应生成 >=3 幕分镜，实际仅 {}",
+                rec.scene.lyric_visuals.len()
+            );
+            assert!(
+                cov_pct >= 75.0,
+                "《{title}》歌词覆盖率偏低 ({cov_pct:.0}%)，storyboard={storyboard:?}"
+            );
+        }
     }
 }

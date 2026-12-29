@@ -62,10 +62,20 @@ EXPRESSION VARIABLES: rms, bass, low_mid, mid, high_mid, high, energy, centroid,
 FUNCTIONS: sin, cos, abs, min, max, clamp, mix, smoothstep, pow, pulse, ternary (a ? b : c)
 
 RULES:
-1. NEVER output timestamps in ms. Reference ONLY segment IDs and lyric line numbers provided in input.
+1. NEVER output timestamps in ms. Reference ONLY segment IDs and lyric line numbers `[idx]` provided in input.
 2. If beat_confidence < 0.40 (classical/rubato/ambient), NEVER use transition.kind="beat_cut"; use crossfade.
 3. For action="echo_word", text MUST appear verbatim in that lyric line.
-4. Emit 2-5 rich "lyric_visual" ops covering the lyrics (or from_line=0, to_line=999 for instrumental / custom mood prompts!). Compose expressive, gallery-grade SVG paths, glowing groups, and custom-shape particle emitters that directly illustrate the actual imagery of those lyrics (paper boat, rain ripples, floating hearts, whale, Ferris wheel, lantern, clock, cherry tree, city skyline, etc.)!
+4. FULL-SONG CONTINUOUS STORYBOARD (CRITICAL FOR REAL SONGS):
+   - Read ALL provided lyrics carefully (including metaphors, Chinese/English/Japanese imagery, and translations).
+   - Emit 5–10 continuous, non-overlapping "lyric_visual" ops that tile the ENTIRE song from the FIRST clean lyric index to the LAST clean lyric index with ZERO gaps! (For instrumental / custom mood prompts with no lyrics, emit 1 rich op with from_line=0, to_line=999.)
+   - Split a new "lyric_visual" whenever the imagery or emotion shifts! Interpret real poetic lyrics vividly:
+     * "小黄花 / 蒲公英 / 青花" -> blooming yellow flowers or celadon porcelain silhouettes + drifting petals
+     * "天青色等烟雨 / 炊烟袅袅" -> celadon mist + fine diagonal rain + rising smoke curves over river
+     * "刮风 / 院子落叶 / 晚风" -> swirling maple/autumn leaf svg_path emitter + wind ribbons
+     * "雨下整夜 我的爱溢出 / Set fire to the rain" -> COMBINE BOTH imagery layers (rain streaks + rising hearts OR rain + rising amber flames) in the SAME elements array!
+     * "和我在成都的街头 / 熄灭的灯" -> warm glowing streetlamp posts + twilight mist + willow leaves
+     * "夜空中最亮的星" -> one blazing polar star with cross-flare + constellations + night mist
+   - Every "lyric_visual" MUST include at least 1 concrete recognizable SVG subject (Path/Group or custom shape_path Emitter) + 1 atmospheric layer (Glow or Emitter). Never return empty or generic bare circles!
 5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and gallery-grade.
 
 EXAMPLE:
@@ -381,13 +391,22 @@ pub fn build_dynamic_user_prompt(
 
     match privacy {
         PrivacyMode::Full => {
-            let clean = lyrics.clean_lines_for_llm();
+            let clean = lyrics.clean_lines_rich();
             if clean.is_empty() {
                 out.push_str("Lyrics: none (instrumental — anchor cues with line: null; emit 1 rich lyric_visual op with from_line:0, to_line:999 illustrating the track mood or USER INSPIRATION!)\n");
             } else {
-                out.push_str("Lyrics:\n");
-                for (idx, ms, text) in clean.into_iter().take(70) {
-                    out.push_str(&format!("[{idx}] ({:.1}s) {text}\n", ms as f32 / 1000.0));
+                let first_idx = clean.first().map(|c| c.0).unwrap_or(0);
+                let last_idx = clean.last().map(|c| c.0).unwrap_or(first_idx);
+                out.push_str(&format!(
+                    "Lyrics ({} lines, index range [{first_idx}..{last_idx}] — tile the ENTIRE range continuously with 5-10 lyric_visual ops, zero gaps!):\n",
+                    clean.len()
+                ));
+                for (idx, ms, text, tr) in clean.into_iter().take(110) {
+                    if let Some(t) = tr {
+                        out.push_str(&format!("[{idx}] ({:.1}s) {text}  // 译: {t}\n", ms as f32 / 1000.0));
+                    } else {
+                        out.push_str(&format!("[{idx}] ({:.1}s) {text}\n", ms as f32 / 1000.0));
+                    }
                 }
             }
         }

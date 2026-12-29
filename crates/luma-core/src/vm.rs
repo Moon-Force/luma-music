@@ -58,6 +58,7 @@ enum Op {
     Sub,
     Mul,
     Div,
+    Mod,
     Gt,
     Lt,
     Ge,
@@ -183,6 +184,11 @@ impl CompiledExpr {
                     let a = pop!();
                     push!(if b.abs() < 1e-6 { 0.0 } else { a / b });
                 }
+                Op::Mod => {
+                    let b = pop!();
+                    let a = pop!();
+                    push!(if b.abs() < 1e-6 { 0.0 } else { a.rem_euclid(b.abs()) });
+                }
                 Op::Gt => {
                     let b = pop!();
                     let a = pop!();
@@ -276,6 +282,7 @@ enum Tok {
     Minus,
     Star,
     Slash,
+    Percent,
     LParen,
     RParen,
     LBracket,
@@ -335,6 +342,7 @@ fn tokenize(s: &str) -> Result<Vec<Tok>, String> {
             b'-' => { out.push(Tok::Minus); i += 1; }
             b'*' => { out.push(Tok::Star); i += 1; }
             b'/' => { out.push(Tok::Slash); i += 1; }
+            b'%' => { out.push(Tok::Percent); i += 1; }
             b'(' => { out.push(Tok::LParen); i += 1; }
             b')' => { out.push(Tok::RParen); i += 1; }
             b'[' => { out.push(Tok::LBracket); i += 1; }
@@ -451,6 +459,7 @@ impl Parser {
             let op = match tok {
                 Tok::Star => Op::Mul,
                 Tok::Slash => Op::Div,
+                Tok::Percent => Op::Mod,
                 _ => break,
             };
             self.pos += 1;

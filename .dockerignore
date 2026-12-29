@@ -1,0 +1,10 @@
+.git
+.env
+dist
+target
+prototype
+docs
+.workbuddy
+*.exe
+*.png
+*.wav

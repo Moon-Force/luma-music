@@ -11,10 +11,11 @@ use luma_core::{
 use std::collections::HashMap;
 use std::f32::consts::{PI, TAU};
 
-/// 预编译缓存：避免每帧重复解析 SVG Path 或编译绑定表达式（0 分配热路径）。
+/// 预编译缓存：避免每帧重复解析 SVG Path、重复耳切三角剖分或重编绑定表达式（0 分配热路径）。
 #[derive(Default)]
 pub struct CanvasRenderCache {
     svg_cache: HashMap<String, Vec<SvgSubpath>>,
+    tri_cache: HashMap<String, Vec<Vec<u32>>>,
     expr_cache: HashMap<String, Option<CompiledExpr>>,
 }
 
@@ -23,10 +24,27 @@ impl CanvasRenderCache {
         if !self.svg_cache.contains_key(d) {
             if self.svg_cache.len() > 256 {
                 self.svg_cache.clear();
+                self.tri_cache.clear();
             }
-            self.svg_cache.insert(d.to_string(), parse_svg_path(d));
+            let subs = parse_svg_path(d);
+            let tris: Vec<Vec<u32>> = subs
+                .iter()
+                .map(|sp| {
+                    let pts: Vec<Pos2> = sp.points.iter().map(|p| Pos2::new(p[0], p[1])).collect();
+                    ear_clip_indices(&pts)
+                })
+                .collect();
+            self.svg_cache.insert(d.to_string(), subs);
+            self.tri_cache.insert(d.to_string(), tris);
         }
         self.svg_cache.get(d).map(|v| v.as_slice()).unwrap_or(&[])
+    }
+
+    fn get_tris(&self, d: &str, subpath_idx: usize) -> Option<&[u32]> {
+        self.tri_cache
+            .get(d)
+            .and_then(|v| v.get(subpath_idx))
+            .map(|t| t.as_slice())
     }
 
     fn eval_expr(&mut self, expr: &Option<String>, sig: &SignalSnapshot, time: f32, default: f32) -> f32 {
@@ -256,7 +274,7 @@ fn paint_list(
                 let center = if cnt > 0 { [sx / cnt as f32, sy / cnt as f32] } else { [500.0, 500.0] };
                 let (rs, rc) = erot.sin_cos();
 
-                for sp in &subpaths {
+                for (si, sp) in subpaths.iter().enumerate() {
                     let screen_pts: Vec<Pos2> = sp
                         .points
                         .iter()
@@ -278,7 +296,11 @@ fn paint_list(
                                 let glow_stroke = Stroke::new(sw * 4.5, rgba(rgb, a * 0.14));
                                 painter.add(Shape::closed_line(screen_pts.clone(), glow_stroke));
                             }
-                            fill_concave_polygon(painter, &screen_pts, rgba(rgb, a));
+                            if let Some(ti) = cache.get_tris(d, si).filter(|t| !t.is_empty()) {
+                                fill_indexed_polygon(painter, &screen_pts, ti, rgba(rgb, a));
+                            } else {
+                                fill_concave_polygon(painter, &screen_pts, rgba(rgb, a));
+                            }
                         }
                     }
                     if let Some(sc) = stroke {
@@ -381,7 +403,13 @@ fn paint_emitter(
     time: f32,
     cache: &mut CanvasRenderCache,
 ) {
-    let custom_subpaths = shape_path.map(|d| cache.get_svg(d).to_vec());
+    let custom_subpaths = shape_path.map(|d| {
+        let subs = cache.get_svg(d).to_vec();
+        let tris: Vec<Vec<u32>> = (0..subs.len())
+            .map(|idx| cache.get_tris(d, idx).unwrap_or(&[]).to_vec())
+            .collect();
+        (subs, tris)
+    });
     let (y_min, y_max, x_min, x_max) = match area {
         "top" => (0.02f32, 0.48f32, 0.02f32, 0.98f32),
         "bottom" => (0.64, 0.97, 0.04, 0.96),
@@ -454,11 +482,11 @@ fn paint_emitter(
             continue;
         }
 
-        // 若提供了自定义 SVG 形状路径（纸飞机/音符/枫叶/灯笼/气泡...），优先渲染自定义路径！
-        if let Some(subs) = custom_subpaths.as_ref().filter(|s| !s.is_empty()) {
+        // 若提供了自定义 SVG 形状路径（纸飞机/音符/枫叶/灯笼/气泡...），使用缓存三角剖分 O(V) 极速渲染！
+        if let Some((subs, tris)) = custom_subpaths.as_ref().filter(|(s, _)| !s.is_empty()) {
             let sc = p_size / 16.0;
             let (rs, rc) = rot.sin_cos();
-            for sp in subs {
+            for (si, sp) in subs.iter().enumerate() {
                 let pts: Vec<Pos2> = sp
                     .points
                     .iter()
@@ -472,7 +500,9 @@ fn paint_emitter(
                     if glow {
                         painter.add(Shape::closed_line(pts.clone(), Stroke::new(3.5_f32, rgba(rgb, fa * 0.25))));
                     }
-                    fill_concave_polygon(painter, &pts, rgba(rgb, fa * 0.72));
+                    if let Some(ti) = tris.get(si).filter(|t| !t.is_empty()) {
+                        fill_indexed_polygon(painter, &pts, ti, rgba(rgb, fa * 0.72));
+                    }
                     painter.add(Shape::closed_line(pts, Stroke::new(1.3_f32, rgba(rgb, fa))));
                 } else if pts.len() >= 2 {
                     painter.add(Shape::line(pts, Stroke::new(1.6_f32, rgba(rgb, fa))));
@@ -618,14 +648,26 @@ fn paint_smooth_radial_glow(painter: &Painter, center: Pos2, radius: f32, rgb: [
     painter.add(Shape::mesh(mesh));
 }
 
-/// 耳切三角剖分填充任意凹多边形（让 LLM 自由画出的纸船/鲸鱼/爱心/弯月/山峰 100% 完美填充，零凸包错位）。
-fn fill_concave_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
-    let n = pts.len();
-    if n < 3 || color.a() == 0 {
+/// 使用预计算的耳切三角索引快速填充多边形（O(V) 零重复剖分）。
+fn fill_indexed_polygon(painter: &Painter, pts: &[Pos2], tri_indices: &[u32], color: Color32) {
+    if pts.len() < 3 || tri_indices.len() < 3 || color.a() == 0 {
         return;
     }
+    let mut mesh = Mesh::default();
+    for &p in pts {
+        mesh.colored_vertex(p, color);
+    }
+    mesh.indices.extend_from_slice(tri_indices);
+    painter.add(Shape::mesh(mesh));
+}
+
+/// 一次性计算任意凹多边形的耳切三角索引。
+fn ear_clip_indices(pts: &[Pos2]) -> Vec<u32> {
+    let n = pts.len();
+    if n < 3 {
+        return Vec::new();
+    }
     let mut indices: Vec<usize> = (0..n).collect();
-    // 计算有向面积以统一绕序（顺时针/逆时针均可正确剖分）
     let mut area2 = 0.0f32;
     for i in 0..n {
         let a = pts[i];
@@ -633,17 +675,12 @@ fn fill_concave_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
         area2 += a.x * b.y - b.x * a.y;
     }
     if area2.abs() < 1e-3 {
-        return;
+        return Vec::new();
     }
     if area2 < 0.0 {
         indices.reverse();
     }
-
-    let mut mesh = Mesh::default();
-    for &p in pts {
-        mesh.colored_vertex(p, color);
-    }
-
+    let mut out = Vec::with_capacity((n - 2) * 3);
     let mut guard = 0usize;
     while indices.len() > 3 && guard < n * n {
         guard += 1;
@@ -669,7 +706,9 @@ fn fill_concave_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
                 }
             }
             if !contains_other {
-                mesh.add_triangle(i0 as u32, i1 as u32, i2 as u32);
+                out.push(i0 as u32);
+                out.push(i1 as u32);
+                out.push(i2 as u32);
                 indices.remove(i);
                 clipped = true;
                 break;
@@ -680,11 +719,17 @@ fn fill_concave_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
         }
     }
     if indices.len() == 3 {
-        mesh.add_triangle(indices[0] as u32, indices[1] as u32, indices[2] as u32);
+        out.push(indices[0] as u32);
+        out.push(indices[1] as u32);
+        out.push(indices[2] as u32);
     }
-    if !mesh.indices.is_empty() {
-        painter.add(Shape::mesh(mesh));
-    }
+    out
+}
+
+/// 耳切三角剖分填充任意凹多边形（让 LLM 自由画出的纸船/鲸鱼/爱心/弯月/山峰 100% 完美填充，零凸包错位）。
+fn fill_concave_polygon(painter: &Painter, pts: &[Pos2], color: Color32) {
+    let tris = ear_clip_indices(pts);
+    fill_indexed_polygon(painter, pts, &tris, color);
 }
 
 #[inline]

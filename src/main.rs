@@ -238,6 +238,7 @@ struct LumaApp {
     visual_key: String,
     visual_alpha: f32,
     initial_prompt: Option<String>,
+    initial_seek_ms: Option<u64>,
     sigrec_active: Option<SignalRecording>,
 
     // UI & Interaction state
@@ -292,6 +293,7 @@ impl LumaApp {
         start_light: bool,
         start_motif: Option<VisualMotif>,
         initial_prompt: Option<String>,
+        initial_seek_ms: Option<u64>,
     ) -> Self {
         let cache = Arc::new(CacheManager::new(paths.clone(), config.cache_limit_mb));
         let ledger = TokenLedger::load(&paths.ledger_file());
@@ -396,6 +398,7 @@ impl LumaApp {
             visual_key: String::new(),
             visual_alpha: 0.0,
             initial_prompt,
+            initial_seek_ms,
             sigrec_active: None,
             window_mode: WindowMode::Immersive,
             minimized: false,
@@ -1294,6 +1297,9 @@ impl LumaApp {
                 self.queue.jump_to_track(first_new);
                 let init_p = self.initial_prompt.take();
                 self.play_current_track(init_p.is_some(), init_p);
+                if let Some(seek_ms) = self.initial_seek_ms.take() {
+                    self.seek_to_ms(seek_ms);
+                }
             }
             self.set_toast(format!("已加入 {count} 首曲目"));
         }
@@ -1478,6 +1484,9 @@ impl ApplicationHandler for LumaApp {
                 self.mood_text = p.clone();
             }
             self.play_current_track(init_p.is_some(), init_p);
+            if let Some(seek_ms) = self.initial_seek_ms.take() {
+                self.seek_to_ms(seek_ms);
+            }
         } else if let Some(prompt) = self.initial_prompt.take() {
             self.mood_text = prompt.clone();
             self.direct_custom_prompt(prompt);
@@ -1923,9 +1932,10 @@ impl ApplicationHandler for LumaApp {
                     }
                 }
 
-                // OpenAI Intelligent UI 开放式可组合视觉画面调度（优先 LLM 实时创作，0ms 本地同原语保底，平滑淡入淡出）
+                // OpenAI Intelligent UI 开放式可组合视觉画面调度（优先 LLM 全曲无断层分镜，0ms 多意象保底 + 同段自然延展不闪白）
                 let desired_vis: Option<LyricVisualScene> = {
                     let llm_match = if let Some(li) = active_lyric_idx {
+                        // 1. 精确命中涵盖当前行的 LLM 分镜
                         self.reconciler
                             .scene
                             .lyric_visuals
@@ -1933,23 +1943,31 @@ impl ApplicationHandler for LumaApp {
                             .rev()
                             .find(|v| v.from_line <= li && li <= v.to_line)
                             .cloned()
+                            // 2. 容错延展：若行间有短暂空隙，自然延续最近一幕已完成分镜（避免切黑）
                             .or_else(|| {
                                 self.reconciler
                                     .scene
                                     .lyric_visuals
                                     .iter()
-                                    .rev()
-                                    .find(|v| v.from_line == 0 && v.to_line >= 50)
+                                    .filter(|v| v.from_line <= li)
+                                    .max_by_key(|v| v.from_line)
                                     .cloned()
                             })
+                            .or_else(|| self.reconciler.scene.lyric_visuals.first().cloned())
                     } else {
-                        self.reconciler.scene.lyric_visuals.last().cloned()
+                        self.reconciler.scene.lyric_visuals.first().cloned()
                     };
                     llm_match.or_else(|| {
                         active_lyric_idx.and_then(|li| {
-                            self.current_lyrics.lines.get(li).and_then(|line| {
+                            // 0ms 本地多意象兜底：当前行无直白意象词时，向前平滑沿用同段最近 3 行内意象，杜绝画面突兀消失
+                            let back_start = li.saturating_sub(3);
+                            (back_start..=li).rev().find_map(|idx| {
+                                let line = self.current_lyrics.lines.get(idx)?;
+                                if line.is_credit {
+                                    return None;
+                                }
                                 compose_offline_lyric_visual(
-                                    li,
+                                    idx,
                                     &line.text,
                                     line.translation.as_deref(),
                                 )
@@ -2527,7 +2545,7 @@ fn director_worker(
                     api_key: key,
                     model: config.llm_model.clone(),
                     disable_thinking: config.llm_disable_thinking,
-                    timeout_secs: 15,
+                    timeout_secs: 25,
                 };
 
                 // 专辑级视觉统一
@@ -2817,6 +2835,7 @@ fn main() {
     let mut start_light = false;
     let mut start_motif: Option<VisualMotif> = None;
     let mut initial_prompt: Option<String> = None;
+    let mut initial_seek_ms: Option<u64> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -2834,6 +2853,9 @@ fn main() {
             cli_session_flags = true;
         } else if let Some(pr) = arg.strip_prefix("--prompt=") {
             initial_prompt = Some(pr.to_string());
+            cli_session_flags = true;
+        } else if let Some(sk) = arg.strip_prefix("--seek=") {
+            initial_seek_ms = sk.parse::<f32>().ok().map(|s| (s.max(0.0) * 1000.0) as u64);
             cli_session_flags = true;
         } else if arg == "--pure" {
             config.pure_mode = true;
@@ -2883,6 +2905,7 @@ fn main() {
         start_light,
         start_motif,
         initial_prompt,
+        initial_seek_ms,
     );
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[Luma] 事件循环异常退出: {e}");
