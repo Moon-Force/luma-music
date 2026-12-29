@@ -4,6 +4,7 @@
 use crate::analyzer::TrackAnalysis;
 use crate::dsp::SignalSnapshot;
 use crate::lyrics::LyricsDoc;
+use crate::motif::VisualMotif;
 use crate::palettes::{find_palette, palette_by_mood, SurfaceMode};
 use crate::vm::CompiledExpr;
 use serde::{Deserialize, Serialize};
@@ -40,13 +41,15 @@ pub enum CueAction {
     PalettePulse,
     CameraDrift,
     LyricAccent,
+    /// 歌词语义具象意象画面（下雨/爱心/飘雪/花瓣/流星/焰火/海浪/明月/雷电/晨光/蝶翼/霓虹）
+    Motif,
 }
 
 impl CueAction {
     pub fn cooldown_beats(self) -> u32 {
         match self {
             Self::Burst | Self::Ripple => 2,
-            Self::EchoWord | Self::PalettePulse => 4,
+            Self::EchoWord | Self::PalettePulse | Self::Motif => 4,
             Self::CameraDrift => 8,
             Self::LyricAccent => 1,
         }
@@ -130,6 +133,8 @@ pub struct SceneCue {
     pub layer: String,
     #[serde(default)]
     pub text: String,
+    #[serde(default)]
+    pub motif: String,
     pub strength: f32,
     pub duration_beats: u32,
 }
@@ -192,6 +197,8 @@ pub enum StreamOp {
         layer: String,
         #[serde(default)]
         text: String,
+        #[serde(default)]
+        motif: String,
         #[serde(default = "default_strength")]
         strength: f32,
         #[serde(default = "default_dur_beats")]
@@ -548,6 +555,7 @@ impl SceneReconciler {
                 action,
                 layer,
                 text,
+                motif,
                 strength,
                 duration_beats,
             } => {
@@ -566,6 +574,23 @@ impl SceneReconciler {
                     }
                 }
                 let clean_text: String = text.trim().chars().take(14).collect();
+                let clean_motif = if act == CueAction::Motif {
+                    let candidate = if !motif.trim().is_empty() {
+                        motif.as_str()
+                    } else {
+                        clean_text.as_str()
+                    };
+                    match VisualMotif::from_str_id(candidate) {
+                        Some(m) => m.id().to_string(),
+                        None => {
+                            self.report.dropped_ops += 1;
+                            self.report.notes.push(format!("拒绝未知意象 motif '{candidate}'"));
+                            return false;
+                        }
+                    }
+                } else {
+                    String::new()
+                };
                 if act == CueAction::EchoWord {
                     if clean_text.is_empty() {
                         self.report.dropped_ops += 1;
@@ -605,12 +630,13 @@ impl SceneReconciler {
                     action: act,
                     layer: clean_layer,
                     text: clean_text,
+                    motif: clean_motif,
                     strength: if strength.is_finite() {
                         strength.clamp(0.1, 1.0)
                     } else {
                         0.7
                     },
-                    duration_beats: duration_beats.clamp(1, 12),
+                    duration_beats: duration_beats.clamp(1, 24),
                 });
                 self.report.accepted_ops += 1;
                 true
@@ -729,6 +755,7 @@ fn parse_cue_action(s: &str) -> Option<CueAction> {
         "palette_pulse" => Some(CueAction::PalettePulse),
         "camera_drift" => Some(CueAction::CameraDrift),
         "lyric_accent" => Some(CueAction::LyricAccent),
+        "motif" => Some(CueAction::Motif),
         _ => None,
     }
 }

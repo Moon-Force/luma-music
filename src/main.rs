@@ -17,13 +17,13 @@ use cover::{load_lyrics_for_track, load_or_cache_cover, scan_paths_for_tracks, C
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use gfx::{GfxStage, StageRenderParams};
 use luma_core::{
-    adjust_oklab, build_dynamic_user_prompt, export_m3u8, find_palette, generate_local_rule_scene,
-    lerp_oklab, lyrics_content_hash, parse_lrc, parse_m3u8_bytes, AlbumTheme, AppConfig, AppPaths,
-    CacheManager, CueAction, CuratedPalette, DirectorMode, EnvelopeFollower, FeedbackEntry,
-    FeedbackKind, LibraryIndex, LyricsDoc, PlayQueue, PrivacyMode, QualityTier, ReplayGainMode,
-    ResourceGovernor, SanitizeContext, SceneReconciler, SceneScript, SignalRecording,
-    SignalSnapshot, SpringSmoother, SurfaceMode, TokenLedger, TrackAnalysis, TrackEntry,
-    WasapiMode, CURATED_PALETTES,
+    adjust_oklab, build_dynamic_user_prompt, detect_lyric_motif, export_m3u8, find_palette,
+    generate_local_rule_scene, lerp_oklab, lyrics_content_hash, parse_lrc, parse_m3u8_bytes,
+    AlbumTheme, AppConfig, AppPaths, CacheManager, CueAction, CuratedPalette, DirectorMode,
+    EnvelopeFollower, FeedbackEntry, FeedbackKind, LibraryIndex, LyricsDoc, PlayQueue, PrivacyMode,
+    QualityTier, ReplayGainMode, ResourceGovernor, SanitizeContext, SceneReconciler, SceneScript,
+    SignalRecording, SignalSnapshot, SpringSmoother, SurfaceMode, TokenLedger, TrackAnalysis,
+    TrackEntry, VisualMotif, WasapiMode, CURATED_PALETTES,
 };
 use luma_llm::{
     check_github_latest_release, generate_album_theme, repair_ndjson_retry,
@@ -218,6 +218,13 @@ struct LumaApp {
     cue_pulse: f32,
     burst_impulse: f32,
     active_echo: Option<(String, Instant)>,
+    active_motif: VisualMotif,
+    target_motif: VisualMotif,
+    motif_strength: f32,
+    motif_target_strength: f32,
+    motif_hold_until: Option<Instant>,
+    motif_locked: bool,
+    last_scanned_lyric_idx: Option<usize>,
     sigrec_active: Option<SignalRecording>,
 
     // UI & Interaction state
@@ -270,6 +277,7 @@ impl LumaApp {
         open_library: bool,
         open_settings: bool,
         start_light: bool,
+        start_motif: Option<VisualMotif>,
     ) -> Self {
         let cache = Arc::new(CacheManager::new(paths.clone(), config.cache_limit_mb));
         let ledger = TokenLedger::load(&paths.ledger_file());
@@ -355,6 +363,13 @@ impl LumaApp {
             cue_pulse: 0.0,
             burst_impulse: 0.0,
             active_echo: None,
+            active_motif: start_motif.unwrap_or(VisualMotif::Ambient),
+            target_motif: start_motif.unwrap_or(VisualMotif::Ambient),
+            motif_strength: if start_motif.is_some() { 0.95 } else { 0.0 },
+            motif_target_strength: if start_motif.is_some() { 0.95 } else { 0.0 },
+            motif_hold_until: None,
+            motif_locked: start_motif.is_some(),
+            last_scanned_lyric_idx: None,
             sigrec_active: None,
             window_mode: WindowMode::Immersive,
             minimized: false,
@@ -436,6 +451,12 @@ impl LumaApp {
         self.active_echo = None;
         self.cue_pulse = 0.0;
         self.burst_impulse = 0.0;
+        self.last_scanned_lyric_idx = None;
+        if !self.motif_locked {
+            self.target_motif = VisualMotif::Ambient;
+            self.motif_target_strength = 0.0;
+            self.motif_hold_until = None;
+        }
 
         // 1. 读分析缓存（若有）并启动播放
         let cached_ana = self.cache.load_analysis(&track.track_id);
@@ -632,6 +653,7 @@ impl LumaApp {
         }
         self.fired_cues.clear();
         self.cue_pulse = 0.0;
+        self.last_scanned_lyric_idx = None;
         self.ui_dirty = true;
     }
 
@@ -780,6 +802,20 @@ impl LumaApp {
                         }
                     }
                     self.set_toast(format!("预览色板: {}", pal.name));
+                }
+            }
+            UiAction::PreviewMotif(m) => {
+                if self.motif_locked && self.target_motif == m {
+                    self.motif_locked = false;
+                    self.target_motif = VisualMotif::Ambient;
+                    self.motif_target_strength = 0.0;
+                    self.last_scanned_lyric_idx = None;
+                    self.set_toast("已恢复自动随歌词切换画面意象");
+                } else {
+                    self.motif_locked = true;
+                    self.target_motif = m;
+                    self.motif_target_strength = 0.96;
+                    self.set_toast(format!("意象画面预览：{}（再点恢复自动）", m.label_zh()));
                 }
             }
             UiAction::RegenerateLlm => {
@@ -1264,6 +1300,10 @@ impl LumaApp {
             glass_radius1: self.glass_radius1,
             split_scrim: self.split_scrim,
             lyrics_on_right: self.lyrics_on_right,
+            motif_id: self.active_motif.gpu_id(),
+            motif_strength: self.motif_strength,
+            motif_phase: time,
+            motif_pulse: self.cue_pulse,
         }
     }
 }
@@ -1748,6 +1788,14 @@ impl ApplicationHandler for LumaApp {
                                 let dur = Duration::from_millis((cue.duration_beats as u64 * beat_ms as u64).clamp(1500, 7000));
                                 self.active_echo = Some((cue.text.clone(), now + dur));
                                 self.ui_dirty = true;
+                            } else if cue.action == CueAction::Motif && !self.motif_locked {
+                                if let Some(m) = VisualMotif::from_str_id(&cue.motif) {
+                                    let dur = Duration::from_millis((cue.duration_beats as u64 * beat_ms as u64).clamp(4000, 14_000));
+                                    self.target_motif = m;
+                                    self.motif_target_strength = cue.strength.clamp(0.75, 1.0);
+                                    self.motif_hold_until = Some(now + dur);
+                                    self.ui_dirty = true;
+                                }
                             } else if self.governor.allow_flash(now_ms, self.effective_reduce_motion()) {
                                 self.cue_pulse = self.cue_pulse.max(cue.strength);
                                 if cue.action == CueAction::Burst {
@@ -1756,6 +1804,48 @@ impl ApplicationHandler for LumaApp {
                             }
                         }
                     }
+                }
+
+                // 0ms 实时歌词语义意象检测：每当唱到新一句，立即识别雨/爱/雪/花瓣/星/火/海/月/雷/晨光/蝶/霓虹并切画！
+                if !self.motif_locked && active_lyric_idx != self.last_scanned_lyric_idx {
+                    self.last_scanned_lyric_idx = active_lyric_idx;
+                    if let Some(li) = active_lyric_idx {
+                        if let Some(line) = self.current_lyrics.lines.get(li) {
+                            if let Some((m, strength)) =
+                                detect_lyric_motif(&line.text, line.translation.as_deref())
+                            {
+                                self.target_motif = m;
+                                self.motif_target_strength = strength;
+                                self.motif_hold_until = Some(now + Duration::from_secs(7));
+                                self.ui_dirty = true;
+                            }
+                        }
+                    }
+                }
+                if !self.motif_locked {
+                    if let Some(until) = self.motif_hold_until {
+                        if now > until {
+                            self.motif_hold_until = None;
+                            self.target_motif = VisualMotif::Ambient;
+                            self.motif_target_strength = 0.0;
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
+                // 丝滑意象切换过渡：若目标意象改变，先在 ~0.25s 内轻柔淡出旧意象，再平滑绽放新意象（零生硬跳切）
+                if self.active_motif != self.target_motif {
+                    self.motif_strength = (self.motif_strength - dt * 3.8).max(0.0);
+                    if self.motif_strength <= 0.02 {
+                        self.active_motif = self.target_motif;
+                        self.ui_dirty = true;
+                    }
+                } else {
+                    let goal = if self.active_motif == VisualMotif::Ambient {
+                        0.0
+                    } else {
+                        self.motif_target_strength
+                    };
+                    self.motif_strength += (goal - self.motif_strength) * (1.0 - (-dt * 3.6).exp());
                 }
                 self.cue_pulse *= (-dt * 2.4).exp();
                 self.burst_impulse *= (-dt * 4.5).exp();
@@ -1846,6 +1936,8 @@ impl ApplicationHandler for LumaApp {
                         active_lyric_idx,
                         word_progress: word_prog,
                         active_echo_word: echo_ref,
+                        active_motif: self.active_motif,
+                        motif_locked: self.motif_locked,
                         cover: self.current_cover.as_ref(),
                         scene: &self.reconciler.scene,
                         palette: &self.current_palette,
@@ -2362,6 +2454,7 @@ fn main() {
     let mut open_library = false;
     let mut open_settings = false;
     let mut start_light = false;
+    let mut start_motif: Option<VisualMotif> = None;
 
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -2373,6 +2466,9 @@ fn main() {
             cli_session_flags = true;
         } else if let Some(sp) = arg.strip_prefix("--screenshot=") {
             screenshot_path = Some(PathBuf::from(sp));
+            cli_session_flags = true;
+        } else if let Some(mid) = arg.strip_prefix("--motif=") {
+            start_motif = VisualMotif::from_str_id(mid);
             cli_session_flags = true;
         } else if arg == "--pure" {
             config.pure_mode = true;
@@ -2420,6 +2516,7 @@ fn main() {
         open_library,
         open_settings,
         start_light,
+        start_motif,
     );
     if let Err(e) = event_loop.run_app(&mut app) {
         eprintln!("[Luma] 事件循环异常退出: {e}");

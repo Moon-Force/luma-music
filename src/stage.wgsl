@@ -31,6 +31,8 @@ struct StageUniforms {
     glass_rect1: vec4<f32>,
     // glass_meta: radius0_px, radius1_px, split_scrim_strength (0..1), lyrics_on_right (0/1)
     glass_meta: vec4<f32>,
+    // motif_params: motif_id (0..12), motif_strength (0..1), motif_phase, motif_pulse
+    motif_params: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -166,8 +168,8 @@ fn scene_fs(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let r = length(p);
-    let ang_p = atan2(p.y, p.x);
+    let r = max(length(p), 1e-5);
+    let ang_p = atan2(p.y, p.x + 1e-6);
 
     // Slot 2: halo_ring
     if (u.fg_flags.x > 0.5) {
@@ -234,6 +236,160 @@ fn scene_fs(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
+    // --- Slot 2c: 歌词语义具象意象场景层（随歌词实时绘出雨涟漪/心动光晕/星河流星/海浪/明月/雷电/晨曦光束/霓虹光斑） ---
+    let mid_id = u.motif_params.x;
+    let m_str = u.motif_params.y;
+    if (m_str > 0.01 && mid_id > 0.5) {
+        // 1. Rain (雨幕涟漪): 舞台下方绽放多层同心扩散水涟漪
+        if (mid_id < 1.5) {
+            for (var ri = 0; ri < 5; ri = ri + 1) {
+                let rf = f32(ri);
+                let cycle = fract(u.time * 0.42 + rf * 0.21);
+                let rx = -0.52 + hash21(vec2<f32>(rf * 13.7, floor(u.time * 0.42 + rf * 0.21))) * 1.04;
+                let ry = 0.22 + hash21(vec2<f32>(rf * 29.3, floor(u.time * 0.42 + rf * 0.21) + 7.0)) * 0.24;
+                let dp = vec2<f32>(p.x - rx, (p.y - ry) * 3.2);
+                let ring_r = 0.03 + cycle * 0.24;
+                let ring = exp(-abs(length(dp) - ring_r) * 75.0) * (1.0 - cycle) * smoothstep(0.0, 0.12, cycle);
+                let rcol = select(vec3<f32>(0.55, 0.78, 1.0), vec3<f32>(0.22, 0.36, 0.52), is_light > 0.5);
+                if (is_light > 0.5) {
+                    hdr = mix(hdr, rcol, clamp(ring * m_str * 0.42, 0.0, 0.6));
+                } else {
+                    hdr += rcol * ring * m_str * 0.85;
+                }
+            }
+        } else if (mid_id < 2.5) {
+            // 2. Hearts (心动浮心): 温柔玫瑰珊瑚心跳光晕，烘托前景悬浮玻璃桃心
+            let hb = 0.55 + 0.45 * pow(0.5 + 0.5 * sin(u.time * 3.2 + beat * 2.0), 3.0);
+            let glow = exp(-dot(p - vec2<f32>(0.10, -0.02), p - vec2<f32>(0.10, -0.02)) * 2.6);
+            let rose = vec3<f32>(0.95, 0.34, 0.50);
+            if (is_light > 0.5) {
+                hdr = mix(hdr, rose, clamp(glow * m_str * 0.16 * hb, 0.0, 0.28));
+            } else {
+                hdr += rose * glow * m_str * (0.20 + 0.16 * hb);
+            }
+        } else if (mid_id < 3.5) {
+            // 3. Snow (飘雪晶花): 清冽冷月雪雾与底部柔和微光雪气
+            let mist = smoothstep(0.52, -0.10, p.y) * 0.12 + smoothstep(-0.15, 0.55, p.y) * 0.18;
+            let ice = vec3<f32>(0.68, 0.84, 1.0);
+            if (is_light < 0.5) {
+                hdr += ice * mist * m_str * 0.45;
+            }
+        } else if (mid_id < 4.5) {
+            // 4. Petals (樱花花瓣): 春日柔粉微风暖晕
+            let breeze = exp(-pow((p.y + p.x * 0.35 - 0.04 * sin(u.time * 0.6)) * 2.4, 2.0));
+            let sakura = vec3<f32>(0.98, 0.58, 0.72);
+            if (is_light > 0.5) {
+                hdr = mix(hdr, sakura, clamp(breeze * m_str * 0.16, 0.0, 0.25));
+            } else {
+                hdr += sakura * breeze * m_str * 0.18;
+            }
+        } else if (mid_id < 5.5) {
+            // 5. Stars (星河流星): 璀璨星尘 + 3 道错峰划破夜空的拖尾流星
+            for (var si = 0; si < 3; si = si + 1) {
+                let sf = f32(si);
+                let cyc = fract(u.time * 0.36 + sf * 0.34);
+                let vis_w = smoothstep(0.0, 0.08, cyc) * (1.0 - smoothstep(0.38, 0.58, cyc));
+                let head = vec2<f32>(0.55 - sf * 0.30 - cyc * 1.15, -0.40 + sf * 0.11 + cyc * 0.56);
+                let dir = normalize(vec2<f32>(-1.15, 0.56));
+                let rel = p - head;
+                let along = dot(rel, -dir);
+                let perp = abs(dot(rel, vec2<f32>(-dir.y, dir.x)));
+                let tail = exp(-perp * 260.0) * smoothstep(0.34, 0.0, along) * step(0.0, along);
+                let core = exp(-length(rel) * 85.0);
+                let scol = select(vec3<f32>(0.88, 0.94, 1.0), vec3<f32>(0.24, 0.32, 0.48), is_light > 0.5);
+                if (is_light > 0.5) {
+                    hdr = mix(hdr, scol, clamp((tail * 0.65 + core) * vis_w * m_str * 0.55, 0.0, 0.8));
+                } else {
+                    hdr += scol * (tail * 1.15 + core * 2.2) * vis_w * m_str;
+                }
+            }
+        } else if (mid_id < 6.5) {
+            // 6. Fire (炽焰余烬): 舞台底部翻涌温暖琥珀火焰气浪
+            let flame_n = fbm(vec2<f32>(p.x * 3.8, p.y * 2.6 + u.time * 1.35));
+            let base_band = smoothstep(0.08, 0.58, p.y + (flame_n - 0.5) * 0.36);
+            let fcol = mix(vec3<f32>(0.95, 0.24, 0.06), vec3<f32>(1.0, 0.72, 0.22), flame_n);
+            if (is_light > 0.5) {
+                hdr = mix(hdr, fcol, clamp(base_band * m_str * 0.24, 0.0, 0.45));
+            } else {
+                hdr += fcol * base_band * m_str * (0.48 + 0.35 * bass);
+            }
+        } else if (mid_id < 7.5) {
+            // 7. Ocean (海浪潮汐): 4 层丝绸月光海浪波纹与水面粼光
+            for (var wi = 0; wi < 4; wi = wi + 1) {
+                let wf = f32(wi);
+                let wy = 0.14 + wf * 0.095
+                    + 0.028 * sin(p.x * (3.2 + wf * 0.9) + u.time * (0.85 + wf * 0.22) + wf * 1.7) * (0.7 + 0.5 * bass)
+                    + 0.012 * cos(p.x * 7.0 - u.time * 1.25 + wf);
+                let crest = exp(-abs(p.y - wy) * (95.0 - wf * 12.0));
+                let body = smoothstep(wy - 0.01, wy + 0.14, p.y) * (0.14 - wf * 0.02);
+                let wcol = mix(vec3<f32>(0.16, 0.52, 0.86), vec3<f32>(0.68, 0.92, 1.0), crest);
+                if (is_light > 0.5) {
+                    hdr = mix(hdr, vec3<f32>(0.18, 0.42, 0.62), clamp((crest * 0.48 + body * 0.3) * m_str, 0.0, 0.65));
+                } else {
+                    hdr += wcol * (crest * 0.85 + body * 0.45) * m_str;
+                }
+            }
+        } else if (mid_id < 8.5) {
+            // 8. Moon (诗意明月): 根据舞台布局自动悬于歌词侧开阔夜空，绝不被封面遮挡
+            let mpos = vec2<f32>(select(-0.26, 0.42, u.glass_meta.w > 0.5), -0.25);
+            let md = length(p - mpos);
+            let moon_r = 0.135;
+            let disc = smoothstep(moon_r + 0.006, moon_r - 0.004, md);
+            let mare = fbm((p - mpos) * 16.0 + vec2<f32>(1.4, 2.3));
+            let cloud = fbm(vec2<f32>(p.x * 2.2 - u.time * 0.08, p.y * 3.8 + 1.1));
+            let cloud_veil = smoothstep(0.42, 0.78, cloud) * 0.38;
+            let halo = exp(-max(md - moon_r, 0.0) * 6.5) * 0.42 + exp(-max(md - moon_r, 0.0) * 2.2) * 0.16;
+            let moon_rgb = mix(vec3<f32>(0.92, 0.90, 0.82), vec3<f32>(0.72, 0.76, 0.84), mare * 0.45) * (1.0 - cloud_veil);
+            if (is_light > 0.5) {
+                hdr = mix(hdr, vec3<f32>(0.98, 0.95, 0.86), clamp((disc * 0.85 + halo * 0.3) * m_str, 0.0, 0.92));
+            } else {
+                hdr += (moon_rgb * disc * 1.15 + vec3<f32>(0.76, 0.84, 0.98) * halo) * m_str;
+            }
+        } else if (mid_id < 9.5) {
+            // 9. Lightning (雷电风暴): 受 WCAG 频率限制的周期性分形闪电弧（每 ~3.2s 一次瞬耀）
+            let lcyc = fract(u.time * 0.31);
+            let flash = exp(-lcyc * 14.0) * step(lcyc, 0.28);
+            let bolt_x = 0.26 + (fbm(vec2<f32>(p.y * 8.5, floor(u.time * 0.31) * 5.3)) - 0.5) * 0.24;
+            let bolt = exp(-abs(p.x - bolt_x) * 140.0) * smoothstep(0.35, -0.45, p.y);
+            let glow_b = exp(-abs(p.x - bolt_x) * 18.0) * smoothstep(0.40, -0.45, p.y);
+            let lcol = vec3<f32>(0.74, 0.86, 1.0);
+            if (is_light < 0.5) {
+                hdr += lcol * (bolt * 2.4 + glow_b * 0.45) * flash * m_str;
+            }
+        } else if (mid_id < 10.5) {
+            // 10. Sunbeams (晨曦丁达尔光束): 斜上方倾泻体积感耶稣光柱
+            let sun_o = vec2<f32>(0.68, -0.62);
+            let srel = p - sun_o;
+            let sang = atan2(srel.y, srel.x + 1e-6);
+            let rays = pow(0.5 + 0.5 * sin(sang * 11.0 + u.time * 0.35), 2.5) * 0.65
+                     + pow(0.5 + 0.5 * cos(sang * 19.0 - u.time * 0.22), 3.0) * 0.35;
+            let atten = exp(-length(srel) * 0.95);
+            let warm = vec3<f32>(1.0, 0.82, 0.50);
+            if (is_light > 0.5) {
+                hdr = mix(hdr, warm, clamp(rays * atten * m_str * 0.28, 0.0, 0.42));
+            } else {
+                hdr += warm * rays * atten * m_str * (0.48 + 0.16 * energy);
+            }
+        } else if (mid_id < 12.5 && mid_id > 11.5) {
+            // 12. Neon (霓虹都市倒影): 舞台下方散景都市车灯彩晕
+            for (var ni = 0; ni < 6; ni = ni + 1) {
+                let nf = f32(ni);
+                let nx = -0.58 + nf * 0.23 + 0.04 * sin(u.time * 0.4 + nf * 2.1);
+                let ny = 0.24 + 0.10 * cos(nf * 3.1 + u.time * 0.3);
+                let nd = length(p - vec2<f32>(nx, ny));
+                let bokeh = smoothstep(0.085, 0.068, nd) * (0.45 + 0.55 * smoothstep(0.04, 0.072, nd));
+                let ncol = select(
+                    select(vec3<f32>(0.96, 0.28, 0.58), vec3<f32>(0.18, 0.84, 0.96), (ni % 3) == 1),
+                    vec3<f32>(1.0, 0.72, 0.24),
+                    (ni % 3) == 2,
+                );
+                if (is_light < 0.5) {
+                    hdr += ncol * bokeh * m_str * 0.38;
+                }
+            }
+        }
+    }
+
     return vec4<f32>(hdr, 1.0);
 }
 
@@ -264,8 +420,46 @@ fn particle_cs(@builtin(global_invocation_id) gid: vec3<u32>) {
     let force_mode = u.mode_flags.w;
     let swirl = u.particle_params.z;
     let burst = u.particle_params.w;
+    let mid_id = u.motif_params.x;
+    let m_str = u.motif_params.y;
 
-    if (force_mode < 0.5) {
+    // 当歌词意象激活时，按意象物理场驱动显存粒子运动轨迹
+    if (m_str > 0.15 && mid_id > 0.5) {
+        if (mid_id < 1.5 || (mid_id > 8.5 && mid_id < 9.5)) {
+            // Rain / Lightning: 斜风疾雨
+            let target_v = vec2<f32>(-0.14, -(0.68 + energy * 0.35 + pt.props.y * 0.25));
+            pt.vel = mix(pt.vel, target_v, clamp(dt * 5.0, 0.0, 1.0));
+        } else if (mid_id < 2.5) {
+            // Hearts: 温柔心动轻盈上升，伴柔和 S 型摇曳
+            let sway = sin(u.time * 1.45 + pt.props.x * 12.56) * 0.085;
+            let lift = 0.10 + pt.props.y * 0.075 + beat * 0.06;
+            pt.vel = mix(pt.vel, vec2<f32>(sway, lift), clamp(dt * 3.0, 0.0, 1.0));
+        } else if (mid_id < 3.5) {
+            // Snow: 轻柔飘雪（左右飘摇 + 慢速飘落）
+            let drift = sin(u.time * 0.9 + pt.props.x * 15.0) * 0.085 - 0.03;
+            let fall = -(0.09 + pt.props.y * 0.07);
+            pt.vel = mix(pt.vel, vec2<f32>(drift, fall), clamp(dt * 2.5, 0.0, 1.0));
+        } else if (mid_id < 4.5) {
+            // Petals: 樱花花瓣斜风回旋飘落
+            let wx = -0.14 + sin(u.time * 1.3 + pt.props.x * 10.0) * 0.12;
+            let wy = -(0.11 + 0.05 * cos(u.time * 1.7 + pt.props.x * 8.0));
+            pt.vel = mix(pt.vel, vec2<f32>(wx, wy), clamp(dt * 2.6, 0.0, 1.0));
+        } else if (mid_id < 6.5 && mid_id > 5.5) {
+            // Fire: 炽热火星盘旋急升
+            let fx = sin(u.time * 2.8 + pt.props.x * 18.0) * 0.12;
+            let fy = 0.22 + energy * 0.24 + pt.props.y * 0.12;
+            pt.vel = mix(pt.vel, vec2<f32>(fx, fy), clamp(dt * 3.2, 0.0, 1.0));
+        } else if (mid_id > 10.5 && mid_id < 11.5) {
+            // Butterfly: 流光蝴蝶优雅盘旋飞舞
+            let ang = sin(pt.pos.x * 2.4 + u.time * 0.9 + pt.props.x * 6.28) * 3.14;
+            let bv = vec2<f32>(cos(ang) * 0.16, sin(ang) * 0.11 + 0.03);
+            pt.vel = mix(pt.vel, bv, clamp(dt * 2.8, 0.0, 1.0));
+        } else {
+            // Stars / Ocean / Moon / Sunbeams / Neon: 柔和悬浮微流
+            let ang = sin(pt.pos.x * 2.6 + u.time * 0.4) * cos(pt.pos.y * 2.6 - u.time * 0.35) * 4.5;
+            pt.vel = mix(pt.vel, vec2<f32>(cos(ang), sin(ang)) * (0.045 + energy * 0.06), clamp(dt * 2.4, 0.0, 1.0));
+        }
+    } else if (force_mode < 0.5) {
         // curl noise 柔和涡旋
         let ang = sin(pt.pos.x * 3.1 + u.time * 0.5) * cos(pt.pos.y * 3.1 - u.time * 0.4) * 6.2831 * swirl;
         let target_v = vec2<f32>(cos(ang), sin(ang)) * (0.09 + energy * 0.14);
@@ -298,6 +492,8 @@ struct ParticleVsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) local: vec2<f32>,
     @location(1) alpha: f32,
+    @location(2) seed: f32,
+    @location(3) scale_var: f32,
 };
 
 @vertex
@@ -309,23 +505,195 @@ fn particle_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u3
     let q = quad[vid];
     let pt = particles_ro[iid];
     let aspect = u.resolution.x / max(u.resolution.y, 1.0);
-    let is_rain = u.mode_flags.w > 1.5;
-    let base_sz = (0.0032 * u.particle_params.y * pt.props.y) * (1.0 + u.audio_b.w * 0.35);
-    let sx = select(base_sz / aspect, base_sz * 0.32 / aspect, is_rain);
-    let sy = select(base_sz, base_sz * 3.8, is_rain);
+    let mid_id = u.motif_params.x;
+    let m_str = u.motif_params.y;
+    let use_motif = m_str > 0.12 && mid_id > 0.5;
+
+    let is_rain = select(u.mode_flags.w > 1.5, mid_id < 1.5 || (mid_id > 8.5 && mid_id < 9.5), use_motif);
+    var base_sz = (0.0036 * u.particle_params.y * pt.props.y) * (1.0 + u.audio_b.w * 0.32);
+
+    // 具象意象粒子放大到电影级可辨识尺度（爱心/雪花/花瓣/星芒/蝴蝶/霓虹光斑各有景深层次）
+    if (use_motif) {
+        if (mid_id > 1.5 && mid_id < 2.5) {
+            // Hearts: 饱满柔和景深玻璃桃心（随心跳节拍微搏动）
+            base_sz = (0.022 + pt.props.y * 0.024) * (1.0 + u.audio_b.w * 0.16);
+        } else if (mid_id > 2.5 && mid_id < 3.5) {
+            // Snow: 精细六瓣晶花雪片
+            base_sz = 0.015 + pt.props.y * 0.018;
+        } else if (mid_id > 3.5 && mid_id < 4.5) {
+            // Petals: 优雅樱花花瓣
+            base_sz = 0.018 + pt.props.y * 0.017;
+        } else if (mid_id > 4.5 && mid_id < 5.5) {
+            // Stars: 四角星芒
+            base_sz = 0.013 + pt.props.y * 0.014;
+        } else if (mid_id > 5.5 && mid_id < 6.5) {
+            // Fire: 炽热火星余烬
+            base_sz = 0.0065 + pt.props.y * 0.008;
+        } else if (mid_id > 10.5 && mid_id < 11.5) {
+            // Butterfly: 流光双翼蝴蝶
+            base_sz = 0.028 + pt.props.y * 0.022;
+        } else if (mid_id > 11.5 && mid_id < 12.5) {
+            // Neon: 电影散景光斑
+            base_sz = 0.036 + pt.props.y * 0.042;
+        } else if (is_rain) {
+            base_sz = 0.0052 + pt.props.y * 0.0045;
+        } else {
+            base_sz = 0.007 + pt.props.y * 0.009;
+        }
+    }
+
+    var sx = select(base_sz / aspect, base_sz * 0.24 / aspect, is_rain);
+    var sy = select(base_sz, base_sz * 6.2, is_rain);
+
+    // 雨丝施加轻微斜风倾角，更有真实夜雨质感
+    var offset = vec2<f32>(q.x * sx, q.y * sy);
+    if (is_rain) {
+        offset.x += q.y * sy * 0.14 / aspect;
+    }
 
     var out: ParticleVsOut;
-    out.pos = vec4<f32>(pt.pos + vec2<f32>(q.x * sx, q.y * sy), 0.0, 1.0);
+    out.pos = vec4<f32>(pt.pos + offset, 0.0, 1.0);
     out.local = q;
-    out.alpha = pt.props.z * (0.35 + u.audio_b.x * 0.55);
+    out.alpha = pt.props.z * select(0.45 + u.audio_b.x * 0.50, 0.55 + m_str * 0.45, use_motif);
+    out.seed = pt.props.x;
+    out.scale_var = pt.props.y;
     return out;
+}
+
+// Inigo Quilez 解析桃心 SDF（尖底圆顶，边缘柔顺零锯齿）
+fn sd_heart(p_in: vec2<f32>) -> f32 {
+    var p = vec2<f32>(abs(p_in.x), p_in.y + 0.58);
+    if (p.y + p.x > 1.0) {
+        return length(p - vec2<f32>(0.25, 0.75)) - 0.35355;
+    }
+    let v1 = p - vec2<f32>(0.0, 1.0);
+    let m = max(p.x + p.y, 0.0) * 0.5;
+    let v2 = p - vec2<f32>(m, m);
+    return sqrt(min(dot(v1, v1), dot(v2, v2))) * sign(p.x - p.y);
 }
 
 @fragment
 fn particle_fs(in: ParticleVsOut) -> @location(0) vec4<f32> {
-    let d = length(in.local);
-    let mask = pow(smoothstep(1.0, 0.0, d), 1.8);
     let is_light = u.mode_flags.y > 0.5;
+    let mid_id = u.motif_params.x;
+    let m_str = u.motif_params.y;
+    let use_motif = m_str > 0.12 && mid_id > 0.5;
+    let q = in.local;
+
+    if (use_motif) {
+        // 1 & 9. Rain / Lightning: 晶莹斜落雨丝
+        if (mid_id < 1.5 || (mid_id > 8.5 && mid_id < 9.5)) {
+            let core = exp(-abs(q.x) * 4.5) * smoothstep(1.0, 0.1, abs(q.y));
+            let rcol = select(vec3<f32>(0.76, 0.88, 1.0) * 1.4, vec3<f32>(0.20, 0.32, 0.48), is_light);
+            let a = core * in.alpha * m_str * select(0.72, 0.55, is_light);
+            return vec4<f32>(rcol * a, a);
+        }
+
+        // 2. Hearts: 玻璃散景柔光悬浮爱心（暖玫瑰粉 + 珊瑚金 + 顶部微高光，优雅高级不土气）
+        if (mid_id < 2.5) {
+            let tilt = sin(u.time * 1.2 + in.seed * 6.28) * 0.22;
+            let ct = cos(tilt);
+            let st = sin(tilt);
+            let rq = vec2<f32>(q.x * ct - q.y * st, q.x * st + q.y * ct);
+            let d = sd_heart(rq * 0.84);
+            let soft = mix(0.06, 0.22, clamp(in.scale_var - 0.5, 0.0, 1.0));
+            let body = smoothstep(soft, -0.06, d);
+            let rim = smoothstep(0.14, 0.0, abs(d)) * 0.65;
+            let spec = exp(-length(rq - vec2<f32>(-0.24, 0.24)) * 4.5) * body * 0.55;
+            let rose_a = vec3<f32>(1.0, 0.42, 0.58);
+            let rose_b = vec3<f32>(1.0, 0.68, 0.72);
+            let base_c = mix(rose_a, rose_b, fract(in.seed * 7.3));
+            let col = select(base_c * (0.95 + rim * 0.9) + vec3<f32>(1.0, 0.92, 0.95) * spec, base_c * 0.82, is_light);
+            let a = clamp(body * 0.58 + rim * 0.42, 0.0, 1.0) * in.alpha * m_str * select(0.82, 0.68, is_light);
+            return vec4<f32>(col * a, a);
+        }
+
+        // 3. Snow: 旋转六瓣冰晶雪花 SDF
+        if (mid_id < 3.5) {
+            let ang = u.time * (0.5 + in.seed * 0.8) + in.seed * 6.28;
+            let ca = cos(ang);
+            let sa = sin(ang);
+            let rq = vec2<f32>(q.x * ca - q.y * sa, q.x * sa + q.y * ca);
+            let r = length(rq);
+            let th = atan2(rq.y, rq.x + 1e-6);
+            let arm = exp(-abs(sin(th * 3.0)) * (9.0 + r * 8.0)) * smoothstep(0.95, 0.12, r);
+            let branch = exp(-abs(sin(th * 3.0 + 0.35 * sin(r * 14.0))) * 14.0) * smoothstep(0.82, 0.22, r) * step(0.22, r);
+            let core = exp(-r * 5.2);
+            let shape = clamp(arm * 0.85 + branch * 0.55 + core * 0.9, 0.0, 1.0);
+            let scol = select(vec3<f32>(0.88, 0.95, 1.0) * 1.45, vec3<f32>(0.42, 0.54, 0.68), is_light);
+            let a = shape * in.alpha * m_str * select(0.85, 0.65, is_light);
+            return vec4<f32>(scol * a, a);
+        }
+
+        // 4. Petals: 3D 翻飞樱花/玫瑰花瓣 SDF
+        if (mid_id < 4.5) {
+            let ang = u.time * (0.9 + in.seed * 1.2) + in.seed * 6.28;
+            let ca = cos(ang);
+            let sa = sin(ang);
+            let tumble = 0.42 + 0.58 * abs(cos(u.time * 2.1 + in.seed * 11.0));
+            let rq = vec2<f32>((q.x * ca - q.y * sa) / tumble, q.x * sa + q.y * ca);
+            // 上圆带微缺口、下尖的樱花瓣轮廓
+            let p_x = abs(rq.x) * (1.25 - 0.35 * rq.y);
+            let notch = exp(-abs(rq.x) * 9.0) * smoothstep(0.2, 0.8, rq.y) * 0.18;
+            let d = length(vec2<f32>(p_x, rq.y * 0.82 + notch)) - 0.52;
+            let mask = smoothstep(0.10, -0.05, d);
+            let pcol = mix(vec3<f32>(1.0, 0.72, 0.82), vec3<f32>(1.0, 0.90, 0.93), fract(in.seed * 5.7));
+            let col = select(pcol * 1.25, pcol * 0.88, is_light);
+            let a = mask * in.alpha * m_str * select(0.82, 0.75, is_light);
+            return vec4<f32>(col * a, a);
+        }
+
+        // 5. Stars: 四角闪烁星芒
+        if (mid_id < 5.5) {
+            let tw = 0.45 + 0.55 * sin(u.time * 3.8 + in.seed * 25.0);
+            let cross_v = exp(-abs(q.x) * 11.0) * exp(-abs(q.y) * 2.0)
+                        + exp(-abs(q.y) * 11.0) * exp(-abs(q.x) * 2.0);
+            let core = exp(-length(q) * 4.5);
+            let mask = clamp((cross_v * 0.85 + core) * tw, 0.0, 1.0);
+            let scol = mix(vec3<f32>(0.86, 0.93, 1.0), vec3<f32>(1.0, 0.90, 0.66), fract(in.seed * 9.1));
+            let col = select(scol * 1.85, vec3<f32>(0.24, 0.34, 0.52), is_light);
+            let a = mask * in.alpha * m_str;
+            return vec4<f32>(col * a, a);
+        }
+
+        // 6. Fire: 炽热余烬火花
+        if (mid_id < 6.5) {
+            let d = length(q);
+            let mask = pow(smoothstep(1.0, 0.0, d), 1.6);
+            let fcol = mix(vec3<f32>(1.0, 0.34, 0.06), vec3<f32>(1.0, 0.86, 0.36), mask) * 2.2;
+            let a = mask * in.alpha * m_str * 0.9;
+            return vec4<f32>(fcol * a, a);
+        }
+
+        // 11. Butterfly: 振翅扇动的流光双翼蝴蝶 SDF
+        if (mid_id > 10.5 && mid_id < 11.5) {
+            let flap = 0.36 + 0.64 * abs(sin(u.time * 7.2 + in.seed * 14.0));
+            let bx = abs(q.x) / flap;
+            let upper = length(vec2<f32>((bx - 0.42) * 1.25, (q.y - 0.24) * 1.35)) - 0.42;
+            let lower = length(vec2<f32>((bx - 0.32) * 1.45, (q.y + 0.30) * 1.50)) - 0.30;
+            let body = length(vec2<f32>(q.x * 9.0, q.y * 1.5)) - 0.45;
+            let wing_m = smoothstep(0.08, -0.06, min(upper, lower));
+            let body_m = smoothstep(0.10, -0.05, body);
+            let bcol = mix(vec3<f32>(0.52, 0.88, 1.0), vec3<f32>(0.98, 0.72, 0.92), fract(in.seed * 6.3));
+            let col = select(bcol * 1.45, bcol * 0.72, is_light);
+            let a = clamp(wing_m * 0.78 + body_m * 0.95, 0.0, 1.0) * in.alpha * m_str * 0.85;
+            return vec4<f32>(col * a, a);
+        }
+
+        // 12. Neon: 电影感散景霓虹光斑（柔外环）
+        if (mid_id > 11.5 && mid_id < 12.5) {
+            let d = length(q);
+            let disc = smoothstep(1.0, 0.78, d);
+            let ring = smoothstep(0.55, 0.86, d) * disc;
+            let ncol = mix(vec3<f32>(0.20, 0.85, 1.0), vec3<f32>(1.0, 0.34, 0.68), fract(in.seed * 4.7));
+            let a = (disc * 0.32 + ring * 0.42) * in.alpha * m_str * select(0.75, 0.42, is_light);
+            return vec4<f32>(ncol * 1.45 * a, a);
+        }
+    }
+
+    // 默认氛围星尘微粒
+    let d = length(q);
+    let mask = pow(smoothstep(1.0, 0.0, d), 1.8);
     let dark_col = mix(u.col_accent.rgb, vec3<f32>(1.0, 0.96, 0.88), 0.35) * 1.9;
     let light_col = u.col_primary.rgb * 0.55;
     let col = select(dark_col, light_col, is_light);

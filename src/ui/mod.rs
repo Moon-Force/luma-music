@@ -11,7 +11,7 @@ use crate::cover::CoverArt;
 use cpu_raster::{DisplayList, DrawCmd, TextAlign, VectorIcon};
 use luma_core::{
     linear_to_srgb_u8, AppConfig, CuratedPalette, FeedbackKind, LyricsDoc, PlayMode, PlayQueue,
-    QualityTier, SceneScript, SignalSnapshot, StageLayout, SurfaceMode, TokenLedger,
+    QualityTier, SceneScript, SignalSnapshot, StageLayout, SurfaceMode, TokenLedger, VisualMotif,
     CURATED_PALETTES,
 };
 use std::sync::Arc;
@@ -42,6 +42,7 @@ pub enum UiAction {
     FocusMoodInput,
     RegenerateLlm,
     PreviewPalette(usize),
+    PreviewMotif(VisualMotif),
     Feedback(FeedbackKind),
     PlayTrackIndex(usize),
     CyclePrivacyMode,
@@ -130,6 +131,8 @@ pub struct UiFrameInput<'a> {
     pub active_lyric_idx: Option<usize>,
     pub word_progress: f32,
     pub active_echo_word: Option<(&'a str, f32)>,
+    pub active_motif: VisualMotif,
+    pub motif_locked: bool,
     pub cover: Option<&'a CoverArt>,
     pub scene: &'a SceneScript,
     pub palette: &'a CuratedPalette,
@@ -976,17 +979,28 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
     };
     let win_btn_a = chrome_a.max(0.24); // 窗口关闭/最小化按钮静止时微弱保留 24%，随时可见不突兀
 
-    // 左上角极轻动态场景标签（带 1 颗色板呼吸点，绝无横条底框）
-    if chrome_a > 0.05 {
+    // 左上角极轻动态场景与当前歌词意象标签（带 1 颗色板呼吸点，绝无横条底框）
+    let top_left_a = if inp.active_motif != VisualMotif::Ambient {
+        chrome_a.max(0.58)
+    } else {
+        chrome_a
+    };
+    if top_left_a > 0.05 {
         list.push(DrawCmd::Circle {
             cx: 26.0,
             cy: 26.0,
             r: 4.0,
-            fill: mul_alpha(accent, chrome_a),
+            fill: mul_alpha(accent, top_left_a),
             border: [0, 0, 0, 0],
             border_w: 0.0,
         });
-        let director_brief = if inp.scene.theme.rationale.is_empty() {
+        let director_brief = if inp.active_motif != VisualMotif::Ambient {
+            format!(
+                "{}  ·  歌词画面：{}",
+                inp.palette.name,
+                inp.active_motif.label_zh()
+            )
+        } else if inp.scene.theme.rationale.is_empty() {
             format!("Luma  ·  {}", inp.palette.name)
         } else {
             format!("{}  ·  {}", inp.palette.name, inp.scene.theme.rationale)
@@ -998,9 +1012,9 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
             text: director_brief,
             size: 12.0,
             bold: false,
-            color: mul_alpha(fg_sub, chrome_a),
+            color: mul_alpha(fg_sub, top_left_a),
             align: TextAlign::Left,
-            shadow_alpha: (text_shadow as f32 * 0.5 * chrome_a) as u8,
+            shadow_alpha: (text_shadow as f32 * 0.5 * top_left_a) as u8,
             wipe: None,
         });
     }
@@ -1128,8 +1142,8 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
     // 3.6 Liquid Glass 浮层 A：AI 导演灵感与审美面板 (`✦`)
     // -------------------------------------------------------------------------
     if inp.show_ai_popover {
-        let pw = 348.0;
-        let ph = 358.0;
+        let pw = 356.0;
+        let ph = 468.0;
         let px = (w - pw - 20.0).max(16.0);
         let py = 56.0;
         out.glass_rect0 = Rect { x: px, y: py, w: pw, h: ph };
@@ -1203,16 +1217,54 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
             }
         }
 
+        // 12 种歌词具象意象画面快捷直览（默认自动随歌词切换，点选可即时试看/再点恢复自动）
+        let motif_lbl = if inp.motif_locked && inp.active_motif != VisualMotif::Ambient {
+            format!("歌词意象画面（已锁定：{}，再点恢复自动）", inp.active_motif.label_zh())
+        } else {
+            format!("歌词意象画面（当前自动：{}）", inp.active_motif.label_zh())
+        };
+        list.push(DrawCmd::Text {
+            x: px + 18.0, y: py + 146.0, max_w: pw - 36.0,
+            text: motif_lbl, size: 11.0, bold: false, color: fg_dim,
+            align: TextAlign::Left, shadow_alpha: 0, wipe: None,
+        });
+        let m_cw = (pw - 36.0 - 25.0) / 6.0;
+        for (mi, &m) in VisualMotif::SELECTABLE.iter().enumerate() {
+            let row = mi / 6;
+            let col = mi % 6;
+            let mx_p = px + 18.0 + col as f32 * (m_cw + 5.0);
+            let my_p = py + 166.0 + row as f32 * 32.0;
+            let is_on = inp.active_motif == m;
+            add_pill_btn(
+                list,
+                &mut out.hits,
+                mx_p,
+                my_p,
+                m_cw,
+                27.0,
+                m.short_zh(),
+                is_on,
+                hover_pill,
+                accent_soft,
+                accent,
+                subtle_line,
+                fg_main,
+                mx,
+                my,
+                UiAction::PreviewMotif(m),
+            );
+        }
+
         // 一句话灵感中文 IME 输入框
         list.push(DrawCmd::Text {
-            x: px + 18.0, y: py + 148.0, max_w: 220.0,
+            x: px + 18.0, y: py + 240.0, max_w: 240.0,
             text: "一句话灵感（支持中文输入，回车生效）".into(),
             size: 11.0, bold: false, color: fg_dim, align: TextAlign::Left,
             shadow_alpha: 0, wipe: None,
         });
-        let inp_y = py + 168.0;
+        let inp_y = py + 260.0;
         list.push(DrawCmd::RoundedRect {
-            x: px + 18.0, y: inp_y, w: pw - 36.0, h: 42.0, radius: 12.0,
+            x: px + 18.0, y: inp_y, w: pw - 36.0, h: 40.0, radius: 12.0,
             fill: if is_light { [24, 26, 32, 14] } else { [0, 0, 0, 68] },
             border: if inp.mood_focused { accent } else { glass_border },
             border_w: if inp.mood_focused { 1.5 } else { 1.0 },
@@ -1229,42 +1281,42 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
             format!("{}[{}]│", inp.mood_text, inp.ime_preedit)
         };
         list.push(DrawCmd::Text {
-            x: px + 30.0, y: inp_y + 12.0, max_w: pw - 60.0,
+            x: px + 30.0, y: inp_y + 11.0, max_w: pw - 60.0,
             text: input_str, size: 12.5, bold: false,
             color: if inp.mood_text.is_empty() && inp.ime_preedit.is_empty() { fg_dim } else { fg_main },
             align: TextAlign::Left, shadow_alpha: 0, wipe: None,
         });
         out.hits.push(HitZone {
-            x: px + 18.0, y: inp_y, w: pw - 36.0, h: 42.0,
+            x: px + 18.0, y: inp_y, w: pw - 36.0, h: 40.0,
             action: UiAction::FocusMoodInput,
         });
 
         // 主行动胶囊按钮：AI 立即流式重编
-        let regen_y = py + 224.0;
-        let regen_hov = Rect { x: px + 18.0, y: regen_y, w: pw - 36.0, h: 40.0 }.contains(mx, my);
+        let regen_y = py + 312.0;
+        let regen_hov = Rect { x: px + 18.0, y: regen_y, w: pw - 36.0, h: 38.0 }.contains(mx, my);
         list.push(DrawCmd::RoundedRect {
-            x: px + 18.0, y: regen_y, w: pw - 36.0, h: 40.0, radius: 12.0,
+            x: px + 18.0, y: regen_y, w: pw - 36.0, h: 38.0, radius: 12.0,
             fill: if regen_hov { accent } else { accent_soft },
             border: accent, border_w: 1.0,
         });
         let regen_fg = if regen_hov && !is_light { [14, 16, 22, 255] } else { fg_main };
         list.push(DrawCmd::Icon {
-            cx: px + pw * 0.5 - 56.0, cy: regen_y + 20.0, size: 14.0,
+            cx: px + pw * 0.5 - 56.0, cy: regen_y + 19.0, size: 14.0,
             icon: VectorIcon::Refresh, color: regen_fg,
         });
         list.push(DrawCmd::Text {
-            x: px + 26.0, y: regen_y + 11.0, max_w: pw - 36.0,
+            x: px + 26.0, y: regen_y + 10.0, max_w: pw - 36.0,
             text: "AI 流式重编舞台".into(), size: 13.0, bold: true, color: regen_fg,
             align: TextAlign::Center, shadow_alpha: 0, wipe: None,
         });
         out.hits.push(HitZone {
-            x: px + 18.0, y: regen_y, w: pw - 36.0, h: 40.0,
+            x: px + 18.0, y: regen_y, w: pw - 36.0, h: 38.0,
             action: UiAction::RegenerateLlm,
         });
 
         // 四态反馈闭环胶囊（收纳于 AI 面板底部，彻底净化主舞台）
         list.push(DrawCmd::Text {
-            x: px + 18.0, y: py + 280.0, max_w: 220.0,
+            x: px + 18.0, y: py + 366.0, max_w: 220.0,
             text: "这套编排感受如何？".into(), size: 11.0, bold: false, color: fg_dim,
             align: TextAlign::Left, shadow_alpha: 0, wipe: None,
         });
@@ -1277,7 +1329,7 @@ pub fn build_ui_display_list(inp: &UiFrameInput<'_>, list: &mut DisplayList) -> 
         let chip_w = (pw - 36.0 - 24.0) / 4.0;
         for (fi, (lbl, kind)) in fbs.into_iter().enumerate() {
             let cx = px + 18.0 + fi as f32 * (chip_w + 8.0);
-            let cy = py + 302.0;
+            let cy = py + 388.0;
             let hov = Rect { x: cx, y: cy, w: chip_w, h: 34.0 }.contains(mx, my);
             list.push(DrawCmd::RoundedRect {
                 x: cx, y: cy, w: chip_w, h: 34.0, radius: 10.0,

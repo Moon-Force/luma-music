@@ -10,6 +10,7 @@ use crate::analyzer::TrackAnalysis;
 use crate::config::PrivacyMode;
 use crate::library::TrackEntry;
 use crate::lyrics::LyricsDoc;
+use crate::motif::detect_lyric_motif;
 use crate::palettes::{find_palette, SurfaceMode};
 use crate::scene::{
     AlbumTheme, BaseLayer, BlendMode, CueAction, CueAnchor, PaletteSpec, ParamValue, SceneCue,
@@ -28,7 +29,21 @@ OUTPUT FORMAT (CRITICAL):
   Line 1: {"op":"theme","version":2,"surface_mode":"dark"|"light","stage_layout":"...","mood":["..."],"palette":{"id":"...","lightness_shift":0.0,"temperature_shift":0.0,"accent_chroma_scale":1.0},"rationale":"brief <=18 Chinese chars"}
   Line 2: {"op":"layers","base_layers":[{"id":"bg","type":"...","params":{...}},{"id":"main","type":"...","blend":"screen","init":{...},"params":{...}}]}
   Lines 3..N: {"op":"segment","segment":"<segment_id>","overrides":{"<layer_id>.<param>":<num_or_expr>},"transition":{"kind":"crossfade"|"beat_cut","beats":4}}
-  Lines N+1..M: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"...","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.7,"duration_beats":4}
+  Lines N+1..M: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"echo_word"|"motif"|"burst"|"ripple","motif":"<if action=motif>","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.85,"duration_beats":8}
+
+LYRIC-DRIVEN VISUAL MOTIFS (use action="motif" whenever a lyric evokes vivid imagery!):
+- rain (falling rain streaks + puddle ripples: 雨/泪/rain)
+- hearts (luminous floating bokeh hearts: 爱/心/恋/吻/love/heart)
+- snow (drifting 6-petal crystal snowflakes: 雪/冰/冬/snow)
+- petals (fluttering sakura/rose petals: 花/樱/瓣/petal/sakura)
+- stars (twinkling 4-point stars + shooting meteors: 星/银河/流星/star/galaxy)
+- fire (rising glowing embers + heat shimmer: 火/焰/燃/fire/flame)
+- ocean (layered silk moonlit waves: 海/浪/潮/ocean/wave)
+- moon (cinematic glowing moon + clouds: 月/明月/moon)
+- lightning (dramatic thunderbolt arc + wind rain: 雷/电/风暴/lightning/storm)
+- sunbeams (volumetric Tyndall dawn rays: 阳光/晨曦/黎明/sun/dawn)
+- butterfly (fluttering twin-wing luminous butterflies: 蝶/翅膀/羽/butterfly/wing)
+- neon (dreamy cinematic city bokeh lights: 霓虹/街灯/城市/neon/city)
 
 CURATED PALETTE IDs (24 palettes — pick ONE exact id):
 - Dark gallery (surface_mode="dark"):
@@ -52,13 +67,16 @@ RULES:
 1. NEVER output timestamps in ms. Reference ONLY segment IDs and lyric line numbers provided in input.
 2. If beat_confidence < 0.40 (classical/rubato/ambient), NEVER use transition.kind="beat_cut"; use crossfade.
 3. For action="echo_word", text MUST appear verbatim in that lyric line.
-4. Emit 2-4 segments and 3-6 high-impact cues. Keep output crisp and gallery-grade.
+4. Actively emit action="motif" cues on lyrics that evoke concrete imagery (rain, love/hearts, snow, petals, stars, fire, ocean, moon, sunbeams, butterfly, neon) so the stage visibly paints the story of the lyrics!
+5. Emit 2-4 segments and 4-10 expressive cues. Keep output crisp and gallery-grade.
 
 EXAMPLE:
 {"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与微弱街灯"}
 {"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"particle_drift","blend":"screen","init":{"force_mode":"rain"},"params":{"size":"1.2 + beat_env * 1.4"}}]}
 {"op":"segment","segment":"intro","overrides":{"bg.speed":0.05},"transition":{"kind":"crossfade","beats":4}}
 {"op":"segment","segment":"chorus#1","overrides":{"main.swirl":"0.8 + bass * 1.6"},"transition":{"kind":"beat_cut","beats":1}}
+{"op":"cue","anchor":{"line":2,"word":"雨","beat_offset":0},"action":"motif","motif":"rain","strength":0.9,"duration_beats":12}
+{"op":"cue","anchor":{"line":5,"word":"爱","beat_offset":0},"action":"motif","motif":"hearts","strength":0.88,"duration_beats":12}
 {"op":"cue","anchor":{"line":2,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.65,"duration_beats":6}
 "#;
 
@@ -279,9 +297,29 @@ pub fn generate_local_rule_scene(
             action: CueAction::EchoWord,
             layer: "main".into(),
             text: word,
+            motif: String::new(),
             strength: 0.65,
             duration_beats: 4,
         });
+    }
+    // 离线规则导演同样逐句预置具象 Motif Cues，让歌词变化立即可见
+    for (line_idx, _, text) in lyrics.clean_lines_for_llm() {
+        let tr = lyrics.lines.get(line_idx).and_then(|l| l.translation.as_deref());
+        if let Some((motif, strength)) = detect_lyric_motif(text, tr) {
+            cues.push(SceneCue {
+                anchor: CueAnchor {
+                    line: Some(line_idx),
+                    word: String::new(),
+                    beat_offset: 0,
+                },
+                action: CueAction::Motif,
+                layer: "main".into(),
+                text: String::new(),
+                motif: motif.id().to_string(),
+                strength,
+                duration_beats: 12,
+            });
+        }
     }
 
     SceneScript {

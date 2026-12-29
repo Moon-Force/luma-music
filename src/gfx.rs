@@ -29,6 +29,7 @@ struct StageUniforms {
     glass_rect0: [f32; 4],
     glass_rect1: [f32; 4],
     glass_meta: [f32; 4],
+    motif_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -72,6 +73,10 @@ pub struct StageRenderParams {
     pub glass_radius1: f32,
     pub split_scrim: f32,
     pub lyrics_on_right: bool,
+    pub motif_id: u32,
+    pub motif_strength: f32,
+    pub motif_phase: f32,
+    pub motif_pulse: f32,
 }
 
 pub struct GfxStage {
@@ -1010,6 +1015,12 @@ impl GfxStage {
                 params.split_scrim,
                 if params.lyrics_on_right { 1.0 } else { 0.0 },
             ],
+            motif_params: [
+                params.motif_id as f32,
+                params.motif_strength,
+                params.motif_phase,
+                params.motif_pulse,
+            ],
         };
         self.queue
             .write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1025,7 +1036,23 @@ impl GfxStage {
                 label: Some("luma-6slot-encoder"),
             });
 
-        let active_particles = if params.has_particles {
+        // 按当前歌词意象精准控制粒子密度（爱心/雪花/花瓣/蝴蝶用精致中大尺度适量密度，雨丝用饱满细密雨幕）
+        let motif_active = params.motif_id > 0 && params.motif_strength > 0.04;
+        let active_particles = if motif_active {
+            let cap = params.tier.max_particles().min(MAX_PARTICLE_CAPACITY);
+            let desired = match params.motif_id {
+                1 | 9 => 1800, // 雨幕 / 雷雨
+                2 => 110,      // 心动浮心（大尺度玻璃散景爱心，浪漫克制不杂乱）
+                3 => 220,      // 六瓣雪花晶花
+                4 => 160,      // 樱花花瓣
+                5 => 220,      // 四角星芒
+                6 => 520,      // 炽焰火星
+                11 => 56,      // 振翅蝴蝶
+                12 => 42,      // 霓虹散景光斑
+                _ => 180,      // 海浪/明月/晨光伴生光尘
+            };
+            desired.min(cap)
+        } else if params.has_particles {
             ((params.tier.max_particles() as f32 * params.active_ratio.clamp(0.05, 1.0)) as u32)
                 .min(MAX_PARTICLE_CAPACITY)
         } else {
