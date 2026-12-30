@@ -1,3 +1,4 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 //! Luma Music v1.0-rc1 — 动态 LLM 特效本地音乐播放器
 //!
 //! 核心架构（v1.3）：
