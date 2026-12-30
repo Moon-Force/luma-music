@@ -28,7 +28,7 @@ pub use cue::{export_m3u8, parse_cue_bytes, parse_m3u8_bytes, CueTrack};
 pub use director::{
     build_dynamic_user_prompt, build_painter_user_prompt, extract_lyric_imagery_tags,
     generate_local_rule_scene, PainterTask, SceneScriptLite, PAINTER_SYSTEM_PROMPT,
-    PLANNER_SYSTEM_PROMPT, PROMPT_VERSION, STATIC_SYSTEM_PROMPT,
+    PLANNER_SYSTEM_PROMPT, PROMPT_VERSION, SHARED_LUMA_PREFIX, STATIC_SYSTEM_PROMPT,
 };
 pub use dsp::{
     downmix_to_stereo, estimate_key_from_chroma, replaygain_linear, soft_clip, EnvelopeFollower,

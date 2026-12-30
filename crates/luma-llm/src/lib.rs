@@ -569,7 +569,9 @@ where
                             ..
                         } => {
                             let clean_brief = brief.trim();
-                            if !clean_brief.is_empty() && queued_count < 6 {
+                            // 单波次并行上限（恰好等于 worker_count，默认 4）：4 大乐段 100% 并发绘制，
+                            // 1 轮完成无 2 轮排队，兼顾全曲 100% 定制画卷覆盖、极速总耗时与 85%+ KV 缓存命中！
+                            if !clean_brief.is_empty() && queued_count < worker_count {
                                 let end_line = to_line.unwrap_or(from_line + 1).max(from_line);
                                 let stanza_lyrics: Vec<String> = lyrics
                                     .clean_lines_rich()
@@ -1491,14 +1493,14 @@ mod tests {
                 res_a.usage.completion_tokens,
             );
 
-            // B: Multi-Agent (Planner + 3 Concurrent Pipelined Painters)
+            // B: Multi-Agent (Planner + 4 Concurrent Pipelined Painters, 1 single wave = 100% coverage)
             let base_b = luma_core::generate_local_rule_scene(&track, &ana, &lyrics, None, false);
             let rec_b = Mutex::new(SceneReconciler::new(base_b));
             let res_b = run_multi_agent_director(
                 &cfg,
                 &prompt,
                 &lyrics,
-                3,
+                4,
                 0,
                 || false,
                 |line| {

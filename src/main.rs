@@ -2985,7 +2985,7 @@ fn director_worker(
                     config.user_surface_pref == "light",
                 );
                 let ctx = SanitizeContext::from_track(&analysis, &lyrics, max_particles);
-                // 自动路由：多段歌词真实曲目走“主导演 Planner + 3 路并发子画师”流水线；单句灵感/纯音乐走单 Agent 零额外 RTT 快车道
+                // 自动路由：多段歌词真实曲目走“主导演 Planner + 4 路并发子画师”单波次流水线（全曲 4 大幕 100% 精绘覆盖）；单句灵感/纯音乐走单 Agent 零额外 RTT 快车道
                 let use_multi_agent =
                     lyrics.clean_lines_for_llm().len() >= 4 && custom_mood.is_none();
 
@@ -2999,7 +2999,7 @@ fn director_worker(
                         &cloud_cfg,
                         &user_prompt,
                         &lyrics,
-                        3,
+                        4,
                         active_lyric_hint,
                         is_stale,
                         |line| {
@@ -3024,7 +3024,7 @@ fn director_worker(
                     match multi {
                         Ok(mr) => {
                             let tag = format!(
-                                "multi(3w) planner={}ms painters={}/{}",
+                                "multi(4w) planner={}ms painters={}/{}",
                                 mr.planner_ms, mr.painters_ok, mr.painters_spawned
                             );
                             (
