@@ -16,8 +16,8 @@
   --pill-hover: rgba(255, 255, 255, 0.16);
   --play-bg: rgba(255, 255, 255, 0.94);
   --play-fg: #0e141f;
-  --scrim-left: rgba(8, 12, 18, 0.42);
-  --scrim-right: rgba(8, 12, 18, 0.24);
+  --scrim-left: rgba(8, 12, 18, 0.36);
+  --scrim-right: rgba(8, 12, 18, 0.14);
   --scrollbar-thumb: rgba(255, 255, 255, 0.34);
   --scrollbar-track: transparent;
 
@@ -42,8 +42,8 @@
   --pill-hover: rgba(24, 32, 44, 0.10);
   --play-bg: rgba(24, 32, 44, 0.92);
   --play-fg: #f8f6f0;
-  --scrim-left: rgba(250, 247, 240, 0.36);
-  --scrim-right: rgba(250, 247, 240, 0.14);
+  --scrim-left: rgba(250, 247, 240, 0.28);
+  --scrim-right: rgba(250, 247, 240, 0.08);
   --scrollbar-thumb: rgba(30, 40, 56, 0.32);
 }
 
@@ -590,7 +590,8 @@ html, body {
   color: var(--ink-dim);
   transform-origin: left center;
   transform: scale(0.96);
-  opacity: 0.44;
+  opacity: 0.56;
+  text-shadow: 0 2px 14px color-mix(in oklab, var(--bg0) 65%, transparent);
   transition:
     opacity 0.42s cubic-bezier(0.22, 1, 0.36, 1),
     transform 0.42s cubic-bezier(0.22, 1, 0.36, 1),
@@ -599,12 +600,12 @@ html, body {
 }
 
 .lyric-line:hover {
-  opacity: 0.85;
+  opacity: 0.88;
   background: color-mix(in oklab, var(--ink-strong) 6%, transparent);
 }
 
 .lyric-line.near {
-  opacity: 0.62;
+  opacity: 0.72;
   transform: scale(0.985);
 }
 
@@ -612,7 +613,9 @@ html, body {
   opacity: 1;
   color: var(--ink-strong);
   transform: scale(1.03);
-  text-shadow: 0 4px 28px color-mix(in oklab, var(--accent) 40%, transparent);
+  text-shadow:
+    0 2px 18px color-mix(in oklab, var(--bg0) 78%, transparent),
+    0 0 30px color-mix(in oklab, var(--accent) 42%, transparent);
 }
 
 .lyric-text {

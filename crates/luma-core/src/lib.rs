@@ -20,8 +20,8 @@ pub use cache::{
     lyrics_content_hash, CacheManager, FeedbackEntry, FeedbackKind, SignalRecording, TokenLedger,
 };
 pub use canvas::{
-    compose_offline_lyric_visual, parse_svg_path, sanitize_canvas_elements, CanvasElement,
-    LyricVisualScene, SvgSubpath,
+    compose_offline_lyric_visual, parse_svg_path, sanitize_canvas_elements, sanitize_shader_name,
+    CanvasElement, LyricVisualScene, SvgSubpath,
 };
 pub use config::{AppConfig, AppPaths, DirectorMode, PrivacyMode, ReplayGainMode, WasapiMode};
 pub use cue::{export_m3u8, parse_cue_bytes, parse_m3u8_bytes, CueTrack};

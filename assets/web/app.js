@@ -299,9 +299,10 @@
     const hasHtml = !!(st.active_visual && (st.active_visual.elements || []).some((e) => e.kind === 'html_scene'));
     root.dataset.hasHtml = hasHtml ? 'true' : 'false';
     if (st.active_visual && st.active_visual.title) {
+      const shLabel = st.active_visual.shader ? ` · GPU` : '';
       badge.textContent = hasHtml
-        ? `✦ ${st.active_visual.title} · HTML/Canvas`
-        : `✦ ${st.active_visual.title}`;
+        ? `✦ ${st.active_visual.title} · 精绘`
+        : `✦ ${st.active_visual.title}${shLabel}`;
       badge.hidden = false;
     } else {
       badge.hidden = true;

@@ -2,7 +2,7 @@
 //! 流式 NDJSON 协调器（State-Preserving Reconciler）与 Seek 无状态时间轴求值。
 
 use crate::analyzer::TrackAnalysis;
-use crate::canvas::{sanitize_canvas_elements, CanvasElement, LyricVisualScene};
+use crate::canvas::{sanitize_canvas_elements, sanitize_shader_name, CanvasElement, LyricVisualScene};
 use crate::dsp::SignalSnapshot;
 use crate::lyrics::LyricsDoc;
 use crate::motif::VisualMotif;
@@ -260,7 +260,7 @@ pub enum StreamOp {
         #[serde(default = "default_dur_beats")]
         duration_beats: u32,
     },
-    /// 开放式可组合视觉构图指令：LLM 用电影光影原语为当前歌词分镜现场作画。
+    /// 开放式可组合视觉构图指令：LLM 用 GPU 电影着色器 + 38 套精绘主角原语 + 本幕专属色板为当前歌词分镜现场作画。
     LyricVisual {
         #[serde(default)]
         from_line: usize,
@@ -270,6 +270,10 @@ pub enum StreamOp {
         title: String,
         #[serde(default)]
         brief: String,
+        #[serde(default)]
+        shader: Option<String>,
+        #[serde(default)]
+        palette_id: Option<String>,
         #[serde(default)]
         elements: Vec<CanvasElement>,
     },
@@ -724,6 +728,8 @@ impl SceneReconciler {
                 from_line,
                 to_line,
                 title,
+                shader,
+                palette_id,
                 elements,
                 ..
             } => {
@@ -735,6 +741,12 @@ impl SceneReconciler {
                 }
                 let end_line = to_line.unwrap_or(from_line + 1).max(from_line);
                 let clean_title: String = title.trim().chars().take(18).collect();
+                let clean_shader = shader.as_deref().and_then(sanitize_shader_name);
+                let clean_palette = palette_id
+                    .as_deref()
+                    .and_then(find_palette)
+                    .filter(|p| ctx.prefer_surface.map(|pref| p.surface == pref).unwrap_or(true))
+                    .map(|p| p.id.to_string());
                 let vis = LyricVisualScene {
                     from_line,
                     to_line: end_line,
@@ -743,6 +755,8 @@ impl SceneReconciler {
                     } else {
                         clean_title
                     },
+                    shader: clean_shader,
+                    palette_id: clean_palette,
                     elements: clean_elems,
                     from_llm: true,
                 };
@@ -796,6 +810,8 @@ impl SceneReconciler {
                         from_line,
                         to_line: end_line,
                         title: "AI 定制画境".into(),
+                        shader: None,
+                        palette_id: None,
                         elements: clean_elems,
                         from_llm: true,
                     });

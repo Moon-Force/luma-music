@@ -202,17 +202,33 @@ fn default_size() -> f32 { 16.0 }
 fn default_speed() -> f32 { 1.0 }
 fn default_area() -> String { "full".into() }
 
-/// 绑定到一段歌词（`from_line..=to_line`）或整曲的 LLM 现场构图场景。
+/// 绑定到一段歌词（`from_line..=to_line`）或整曲的电影级多图层艺术场景。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LyricVisualScene {
     pub from_line: usize,
     pub to_line: usize,
     #[serde(default)]
     pub title: String,
+    /// 可选的 GPU WebGL2 氛围着色器世界（如 `"shinkai_sky"` / `"rainy_noir"` / `"xuan_ink"` / `"cosmos_nebula"` / `"neon_rain_city"` / `"ocean_caustics"` / `"aurora_borealis"` / `"ember_velvet"`）
+    #[serde(default)]
+    pub shader: Option<String>,
+    /// 可选的本幕专属 OKLab 色板（唱到雨幕/晴天/月夜时丝滑动态变色，极致贴合歌词情绪起伏！）
+    #[serde(default)]
+    pub palette_id: Option<String>,
     #[serde(default)]
     pub elements: Vec<CanvasElement>,
     #[serde(default)]
     pub from_llm: bool,
+}
+
+/// 校验 GPU 氛围着色器白名单（8 套电影级 GLSL 着色器世界）。
+pub fn sanitize_shader_name(raw: &str) -> Option<String> {
+    let t = raw.trim().to_ascii_lowercase();
+    match t.as_str() {
+        "shinkai_sky" | "rainy_noir" | "xuan_ink" | "cosmos_nebula" | "neon_rain_city"
+        | "ocean_caustics" | "aurora_borealis" | "ember_velvet" => Some(t),
+        _ => None,
+    }
 }
 
 /// 扁平化后的 SVG 子路径（已将所有贝塞尔曲线细分展开为平滑折线顶点，渲染器 0 解析直绘）。
@@ -545,10 +561,20 @@ pub fn sanitize_canvas_elements(elements: Vec<CanvasElement>, depth: u32) -> Vec
                 area,
             } => {
                 let clean_eff = match effect.trim().to_ascii_lowercase().as_str() {
+                    // 14 套基础电影氛围原语
                     "rain_parallax" | "city_bokeh" | "mist_mountains" | "silk_waves"
                     | "light_shafts" | "ember_fire" | "bokeh_hearts" | "petals_3d"
                     | "snow_bokeh" | "leaves_drift" | "meteor_shower" | "water_shimmer"
-                    | "celestial_orb" | "lantern_glow" => effect.trim().to_ascii_lowercase(),
+                    | "celestial_orb" | "lantern_glow"
+                    // 24 套 AAA 级精绘程序化主角与电影景观模块
+                    | "wildflowers_meadow" | "tree_swing" | "rain_window" | "oil_umbrella"
+                    | "rainbow_swallows" | "porcelain_vase" | "jiangnan_mist" | "swimming_koi"
+                    | "sakura_bough" | "city_skyline" | "ocean_moonlight" | "sky_whale"
+                    | "deep_jellyfish" | "butterfly_flock" | "heart_ribbon" | "clock_cosmos"
+                    | "sky_lanterns" | "autumn_maple" | "snow_frost" | "lightning_storm"
+                    | "firefly_forest" | "paper_boat" | "ferris_wheel" | "shinkai_clouds" => {
+                        effect.trim().to_ascii_lowercase()
+                    }
                     _ => "city_bokeh".into(),
                 };
                 let clean_area = match area.trim().to_ascii_lowercase().as_str() {
@@ -816,23 +842,42 @@ fn sanitize_color_token(c: &str) -> String {
     }
 }
 
-/// 0ms 本地可组合视觉保底（使用与云端 LLM 完全同一套 SVG Path + Emitter 原语，绝无双轨维护）：
-/// 在云端 DeepSeek 流式构图到达前或离线状态下，立即为常见歌词意象（支持单意象及双意象叠加如“雨+爱”“雨+火”）
-/// 组合生成精致的动态矢量画面。
+/// 0ms 本地可组合视觉引擎（覆盖全套 24 个 AAA 主角模块 + 8 套 GPU 着色器 + 动态色板）：
+/// 在云端 DeepSeek 到达前、离线状态或余额不足时，仍能按歌词具体意象秒出“唱什么就画什么”的电影画面！
 pub fn compose_offline_lyric_visual(
     line_idx: usize,
     line_text: &str,
     translation: Option<&str>,
 ) -> Option<LyricVisualScene> {
+    let mut combined = line_text.to_lowercase();
+    if let Some(tr) = translation {
+        combined.push(' ');
+        combined.push_str(&tr.to_lowercase());
+    }
+
+    // 1. 优先精确命中 15 类高辨识度电影级专属意象（唱到青花瓷/江南/锦鲤/小黄花/秋千/油纸伞/彩虹/大鱼/水母/摩天轮/时间/萤火虫/纸船秒出对应画卷！）
+    if let Some(scene) = compose_hero_lyric_visual(line_idx, &combined) {
+        return Some(scene);
+    }
+
+    // 2. 通用多意象语义组合保底（支持雨+爱、雪+灯笼等双意象叠加）
     let motifs = detect_lyric_motifs_multi(line_text, translation);
     if motifs.is_empty() {
         return None;
     }
     let mut titles: Vec<&str> = Vec::new();
     let mut elements: Vec<CanvasElement> = Vec::new();
+    let mut shader: Option<String> = None;
+    let mut palette_id: Option<String> = None;
     for (motif, _) in motifs {
-        if let Some((t, mut els)) = offline_elements_for_motif(motif) {
+        if let Some((t, sh, pal, mut els)) = offline_elements_for_motif(motif) {
             titles.push(t);
+            if shader.is_none() {
+                shader = Some(sh.to_string());
+            }
+            if palette_id.is_none() {
+                palette_id = Some(pal.to_string());
+            }
             elements.append(&mut els);
         }
     }
@@ -843,9 +888,176 @@ pub fn compose_offline_lyric_visual(
         from_line: line_idx,
         to_line: line_idx + 1,
         title: titles.join(" · "),
+        shader,
+        palette_id,
         elements,
         from_llm: false,
     })
+}
+
+fn has_any(text: &str, kws: &[&str]) -> bool {
+    kws.iter().any(|k| text.contains(k))
+}
+
+fn compose_hero_lyric_visual(line_idx: usize, s: &str) -> Option<LyricVisualScene> {
+    let mk = |title: &str, shader: &str, pal: &str, els: Vec<CanvasElement>| LyricVisualScene {
+        from_line: line_idx,
+        to_line: line_idx + 1,
+        title: title.into(),
+        shader: Some(shader.into()),
+        palette_id: Some(pal.into()),
+        elements: els,
+        from_llm: false,
+    };
+
+    if has_any(s, &["青花", "素胚", "瓶身", "牡丹", "檀香", "瓷", "釉色", "porcelain"]) {
+        return Some(mk(
+            "素胚青花牡丹",
+            "xuan_ink",
+            "celadon_porcelain_light",
+            vec![
+                atmo("porcelain_vase", "primary", Some("secondary"), 1.0, 0.7, 0.0, 0.94, "right"),
+                atmo("silk_waves", "secondary", Some("primary"), 0.75, 0.45, 0.0, 0.56, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["烟雨", "江南", "炊烟", "隔江", "古镇", "小桥", "乌篷船"]) {
+        return Some(mk(
+            "天青烟雨江南",
+            "xuan_ink",
+            "paper_sumi_light",
+            vec![
+                atmo("jiangnan_mist", "primary", Some("secondary"), 1.0, 0.65, 0.0, 0.92, "full"),
+                atmo("rain_parallax", "ice", Some("secondary"), 0.85, 0.95, -0.18, 0.72, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["锦鲤", "游鱼", "荷塘", "碗底", "koi"]) {
+        return Some(mk(
+            "碗底青花锦鲤",
+            "xuan_ink",
+            "celadon_porcelain_light",
+            vec![
+                atmo("swimming_koi", "primary", Some("accent"), 1.0, 0.85, 0.0, 0.92, "right"),
+                atmo("water_shimmer", "secondary", Some("ice"), 0.80, 0.65, 0.0, 0.52, "bottom"),
+            ],
+        ));
+    }
+    if has_any(s, &["小黄花", "野花", "花海", "草原", "向日葵", "wildflower", "meadow"]) {
+        return Some(mk(
+            "暖风小黄花海",
+            "shinkai_sky",
+            "amber_vinyl",
+            vec![
+                atmo("shinkai_clouds", "gold", Some("amber"), 0.90, 0.55, 0.08, 0.82, "top"),
+                atmo("wildflowers_meadow", "gold", Some("amber"), 1.05, 0.90, 0.14, 0.94, "bottom"),
+                atmo("light_shafts", "gold", Some("amber"), 0.80, 0.50, 0.0, 0.68, "top"),
+            ],
+        ));
+    }
+    if has_any(s, &["秋千", "童年", "树下", "swing"]) {
+        return Some(mk(
+            "童年微风秋千",
+            "shinkai_sky",
+            "amber_vinyl",
+            vec![
+                atmo("shinkai_clouds", "gold", Some("amber"), 0.85, 0.50, 0.08, 0.80, "top"),
+                atmo("tree_swing", "gold", Some("amber"), 1.0, 0.90, 0.10, 0.92, "right"),
+                atmo("wildflowers_meadow", "gold", Some("amber"), 0.85, 0.85, 0.12, 0.88, "bottom"),
+            ],
+        ));
+    }
+    if has_any(s, &["油纸伞", "雨伞", "撑伞", "暴雨", "雨渐渐", "雨大", "umbrella"]) {
+        return Some(mk(
+            "暴雨油纸伞",
+            "rainy_noir",
+            "midnight_indigo",
+            vec![
+                atmo("oil_umbrella", "amber", Some("gold"), 1.0, 1.0, -0.28, 0.95, "right"),
+                atmo("rain_parallax", "ice", Some("cyan"), 1.15, 1.25, -0.32, 0.88, "full"),
+                atmo("city_bokeh", "amber", Some("cyan"), 0.65, 0.38, 0.0, 0.58, "right"),
+            ],
+        ));
+    }
+    if has_any(s, &["放晴", "彩虹", "雨燕", "晴天", "rainbow"]) {
+        return Some(mk(
+            "放晴彩虹雨燕",
+            "shinkai_sky",
+            "copper_horizon",
+            vec![
+                atmo("shinkai_clouds", "gold", Some("rose"), 0.90, 0.55, 0.10, 0.84, "top"),
+                atmo("rainbow_swallows", "gold", Some("ice"), 1.0, 0.90, 0.0, 0.92, "full"),
+                atmo("light_shafts", "gold", Some("amber"), 0.85, 0.50, 0.0, 0.74, "top"),
+            ],
+        ));
+    }
+    if has_any(s, &["大鱼", "鲸", "鲲", "whale"]) {
+        return Some(mk(
+            "云海发光巨鲸",
+            "ocean_caustics",
+            "ocean_abyss",
+            vec![
+                atmo("sky_whale", "cyan", Some("ice"), 1.0, 0.85, 0.0, 0.94, "right"),
+                atmo("ocean_moonlight", "ice", Some("cyan"), 0.90, 0.60, 0.0, 0.82, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["水母", "深海", "海底", "jellyfish"]) {
+        return Some(mk(
+            "深海发光水母",
+            "ocean_caustics",
+            "ocean_abyss",
+            vec![
+                atmo("deep_jellyfish", "cyan", Some("violet"), 1.0, 0.80, 0.0, 0.94, "right"),
+                atmo("city_bokeh", "cyan", Some("ice"), 0.60, 0.35, 0.0, 0.45, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["摩天轮", "游乐园", "ferris"]) {
+        return Some(mk(
+            "夜色摩天轮",
+            "ember_velvet",
+            "velvet_dusk",
+            vec![
+                atmo("ferris_wheel", "amber", Some("rose"), 1.0, 0.75, 0.0, 0.94, "right"),
+                atmo("city_bokeh", "gold", Some("rose"), 0.70, 0.35, 0.0, 0.56, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["纸船", "小船", "漂流", "paper boat"]) {
+        return Some(mk(
+            "月色折纸小船",
+            "ocean_caustics",
+            "jade_moonlight",
+            vec![
+                atmo("paper_boat", "ice", Some("gold"), 1.0, 0.75, 0.0, 0.92, "bottom"),
+                atmo("ocean_moonlight", "gold", Some("ice"), 0.85, 0.55, 0.0, 0.80, "full"),
+            ],
+        ));
+    }
+    if has_any(s, &["萤火虫", "竹林", "夏夜", "森林", "firefl"]) {
+        return Some(mk(
+            "夏夜萤火竹林",
+            "cosmos_nebula",
+            "moss_shadow",
+            vec![
+                atmo("firefly_forest", "gold", Some("emerald"), 1.05, 0.85, 0.0, 0.94, "full"),
+                atmo("city_bokeh", "gold", Some("emerald"), 0.55, 0.35, 0.0, 0.45, "right"),
+            ],
+        ));
+    }
+    if has_any(s, &["时间", "时钟", "齿轮", "沙漏", "倒转", "岁月", "clock", "hourglass"]) {
+        return Some(mk(
+            "星象时光齿轮",
+            "cosmos_nebula",
+            "film_teal_amber",
+            vec![
+                atmo("clock_cosmos", "gold", Some("cyan"), 1.0, 0.80, 0.0, 0.90, "right"),
+                atmo("meteor_shower", "gold", Some("ice"), 0.75, 0.70, 0.0, 0.65, "full"),
+            ],
+        ));
+    }
+    None
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -871,124 +1083,141 @@ fn atmo(
     }
 }
 
-fn offline_elements_for_motif(motif: VisualMotif) -> Option<(&'static str, Vec<CanvasElement>)> {
-    let (title, elements) = match motif {
+fn offline_elements_for_motif(
+    motif: VisualMotif,
+) -> Option<(&'static str, &'static str, &'static str, Vec<CanvasElement>)> {
+    let (title, shader, pal, elements) = match motif {
         VisualMotif::Rain => (
-            "烟雨微光",
+            "烟雨微窗",
+            "rainy_noir",
+            "rain_slate_silver",
             vec![
-                atmo("rain_parallax", "ice", Some("cyan"), 1.0, 1.15, -0.22, 0.85, "full"),
-                atmo("city_bokeh", "amber", Some("cyan"), 0.55, 0.35, 0.0, 0.50, "right"),
-                atmo("water_shimmer", "cyan", Some("ice"), 0.75, 0.7, 0.0, 0.50, "bottom"),
+                atmo("rain_parallax", "ice", Some("cyan"), 1.05, 1.15, -0.22, 0.88, "full"),
+                atmo("rain_window", "ice", Some("amber"), 0.95, 0.95, -0.15, 0.85, "right"),
+                atmo("city_bokeh", "amber", Some("cyan"), 0.60, 0.35, 0.0, 0.55, "right"),
             ],
         ),
         VisualMotif::Hearts => (
             "柔光心动",
+            "ember_velvet",
+            "rose_ash",
             vec![
+                atmo("heart_ribbon", "rose", Some("gold"), 0.95, 0.75, 0.0, 0.90, "right"),
                 atmo("bokeh_hearts", "rose", Some("gold"), 0.90, 0.65, 0.06, 0.84, "full"),
-                atmo("city_bokeh", "gold", Some("rose"), 0.60, 0.35, 0.0, 0.48, "full"),
             ],
         ),
         VisualMotif::Snow => (
             "冬夜初雪",
+            "aurora_borealis",
+            "nordic_aurora",
             vec![
-                atmo("snow_bokeh", "ice", Some("white"), 0.95, 0.75, -0.15, 0.85, "full"),
-                atmo("city_bokeh", "gold", Some("ice"), 0.45, 0.30, 0.0, 0.42, "bottom"),
+                atmo("snow_frost", "ice", Some("white"), 1.0, 0.78, -0.18, 0.88, "full"),
+                atmo("city_bokeh", "gold", Some("ice"), 0.45, 0.30, 0.0, 0.45, "bottom"),
             ],
         ),
         VisualMotif::Petals => (
             "花瓣轻风",
+            "shinkai_sky",
+            "velvet_dusk",
             vec![
-                atmo("light_shafts", "gold", Some("sakura"), 0.70, 0.5, 0.0, 0.55, "top"),
+                atmo("sakura_bough", "sakura", Some("gold"), 0.95, 0.75, -0.25, 0.90, "right"),
                 atmo("petals_3d", "sakura", Some("gold"), 0.95, 0.75, -0.32, 0.85, "full"),
             ],
         ),
         VisualMotif::Stars => (
             "星河流星",
+            "cosmos_nebula",
+            "midnight_indigo",
             vec![
-                atmo("meteor_shower", "gold", Some("ice"), 1.0, 0.85, 0.0, 0.88, "full"),
-                atmo("silk_waves", "cyan", Some("violet"), 0.80, 0.55, 0.0, 0.60, "top"),
+                atmo("meteor_shower", "gold", Some("ice"), 1.05, 0.88, 0.0, 0.90, "full"),
+                atmo("silk_waves", "cyan", Some("violet"), 0.80, 0.55, 0.0, 0.62, "top"),
             ],
         ),
         VisualMotif::Moon => (
             "清辉明月",
+            "ocean_caustics",
+            "jade_moonlight",
             vec![
-                atmo("celestial_orb", "gold", Some("ice"), 0.95, 0.5, 0.0, 0.85, "top"),
-                atmo("water_shimmer", "gold", Some("ice"), 0.85, 0.6, 0.0, 0.55, "bottom"),
+                atmo("ocean_moonlight", "gold", Some("ice"), 1.0, 0.65, 0.0, 0.90, "full"),
+                atmo("water_shimmer", "gold", Some("ice"), 0.85, 0.6, 0.0, 0.58, "bottom"),
             ],
         ),
         VisualMotif::Ocean => (
             "山海雾澜",
+            "ocean_caustics",
+            "ocean_abyss",
             vec![
+                atmo("ocean_moonlight", "cyan", Some("ice"), 0.95, 0.6, 0.0, 0.86, "full"),
                 atmo("mist_mountains", "primary", Some("cyan"), 0.90, 0.45, 0.0, 0.75, "bottom"),
-                atmo("silk_waves", "cyan", Some("ice"), 0.95, 0.75, 0.0, 0.72, "bottom"),
-                atmo("water_shimmer", "ice", Some("cyan"), 0.90, 0.7, 0.0, 0.58, "bottom"),
             ],
         ),
         VisualMotif::Butterfly => (
             "流光蝶影",
+            "cosmos_nebula",
+            "plum_velour",
             vec![
-                atmo("city_bokeh", "cyan", Some("violet"), 0.65, 0.45, 0.0, 0.52, "full"),
-                CanvasElement::Emitter {
-                    shape: "butterfly".into(),
-                    shape_path: None,
-                    motion: "swirl".into(),
-                    count: 20,
-                    size: 24.0,
-                    speed: 0.70,
-                    wind: 0.08,
-                    color: "cyan".into(),
-                    opacity: 0.75,
-                    glow: true,
-                    area: "full".into(),
-                },
+                atmo("butterfly_flock", "cyan", Some("violet"), 0.95, 0.80, 0.0, 0.90, "full"),
+                atmo("city_bokeh", "cyan", Some("violet"), 0.60, 0.42, 0.0, 0.50, "full"),
             ],
         ),
         VisualMotif::Fire => (
             "熔金余烬",
+            "ember_velvet",
+            "crimson_ember",
             vec![
-                atmo("ember_fire", "amber", Some("rose"), 1.0, 1.05, 0.12, 0.88, "full"),
-                atmo("city_bokeh", "amber", Some("gold"), 0.55, 0.45, 0.0, 0.48, "bottom"),
+                atmo("ember_fire", "amber", Some("rose"), 1.05, 1.08, 0.12, 0.90, "full"),
+                atmo("city_bokeh", "amber", Some("gold"), 0.55, 0.45, 0.0, 0.50, "bottom"),
             ],
         ),
         VisualMotif::Sunbeams => (
-            "晨曦微光",
+            "晴空晨曦",
+            "shinkai_sky",
+            "amber_vinyl",
             vec![
+                atmo("shinkai_clouds", "gold", Some("amber"), 0.95, 0.55, 0.12, 0.88, "full"),
                 atmo("light_shafts", "gold", Some("amber"), 0.95, 0.55, 0.0, 0.82, "full"),
-                atmo("city_bokeh", "gold", Some("white"), 0.55, 0.35, 0.0, 0.52, "right"),
             ],
         ),
         VisualMotif::Lightning => (
             "骤雨雷鸣",
+            "rainy_noir",
+            "midnight_indigo",
             vec![
+                atmo("lightning_storm", "ice", Some("violet"), 1.0, 1.2, -0.3, 0.90, "full"),
                 atmo("rain_parallax", "ice", Some("violet"), 1.25, 1.45, -0.36, 0.88, "full"),
-                atmo("silk_waves", "ice", Some("cyan"), 0.80, 1.1, 0.0, 0.55, "top"),
             ],
         ),
         VisualMotif::Neon => (
-            "午夜散景",
+            "霓虹午夜",
+            "neon_rain_city",
+            "cyber_cobalt",
             vec![
-                atmo("city_bokeh", "rose", Some("cyan"), 1.05, 0.45, 0.0, 0.82, "full"),
-                atmo("water_shimmer", "rose", Some("cyan"), 0.80, 0.65, 0.0, 0.55, "bottom"),
+                atmo("city_skyline", "rose", Some("cyan"), 1.0, 0.70, 0.0, 0.90, "bottom"),
+                atmo("city_bokeh", "rose", Some("cyan"), 0.85, 0.45, 0.0, 0.72, "full"),
             ],
         ),
         VisualMotif::Leaves => (
-            "秋风落叶",
+            "秋风枫叶",
+            "shinkai_sky",
+            "copper_horizon",
             vec![
-                atmo("leaves_drift", "amber", Some("gold"), 0.95, 0.78, -0.45, 0.85, "full"),
+                atmo("autumn_maple", "amber", Some("rose"), 1.0, 0.80, -0.45, 0.90, "full"),
                 atmo("light_shafts", "gold", Some("amber"), 0.65, 0.45, 0.0, 0.52, "top"),
             ],
         ),
         VisualMotif::Lantern => (
-            "暖灯街角",
+            "天灯暖夜",
+            "ember_velvet",
+            "obsidian_gold",
             vec![
-                atmo("lantern_glow", "amber", Some("gold"), 0.95, 0.55, 0.08, 0.86, "full"),
-                atmo("city_bokeh", "gold", Some("amber"), 0.70, 0.35, 0.0, 0.58, "full"),
+                atmo("sky_lanterns", "amber", Some("gold"), 1.0, 0.62, 0.08, 0.90, "full"),
+                atmo("city_bokeh", "gold", Some("amber"), 0.65, 0.35, 0.0, 0.52, "full"),
             ],
         ),
         VisualMotif::Ambient => return None,
     };
 
-    Some((title, elements))
+    Some((title, shader, pal, elements))
 }
 
 #[cfg(test)]
@@ -1064,5 +1293,50 @@ mod tests {
         assert!(sanitize_scene_js("fetch('https://evil.example')").is_empty());
         assert!(sanitize_scene_js("window.parent.ipc.postMessage('x')").is_empty());
         assert!(sanitize_scene_js("document.cookie").is_empty());
+    }
+
+    #[test]
+    fn aaa_hero_modules_and_gpu_shaders_pass_sanitizer() {
+        for sh in [
+            "shinkai_sky",
+            "rainy_noir",
+            "xuan_ink",
+            "cosmos_nebula",
+            "neon_rain_city",
+            "ocean_caustics",
+            "aurora_borealis",
+            "ember_velvet",
+        ] {
+            assert_eq!(sanitize_shader_name(sh).as_deref(), Some(sh));
+        }
+        assert!(sanitize_shader_name("evil_shader").is_none());
+
+        let heroes = [
+            "wildflowers_meadow", "tree_swing", "rain_window", "oil_umbrella",
+            "rainbow_swallows", "porcelain_vase", "jiangnan_mist", "swimming_koi",
+            "sakura_bough", "city_skyline", "ocean_moonlight", "sky_whale",
+            "deep_jellyfish", "butterfly_flock", "heart_ribbon", "clock_cosmos",
+            "sky_lanterns", "autumn_maple", "snow_frost", "lightning_storm",
+            "firefly_forest", "paper_boat", "ferris_wheel", "shinkai_clouds",
+        ];
+        for eff in heroes {
+            let res = sanitize_canvas_elements(
+                vec![atmo(eff, "gold", Some("ice"), 1.0, 1.0, 0.0, 0.9, "full")],
+                0,
+            );
+            assert_eq!(res.len(), 1);
+            match &res[0] {
+                CanvasElement::Atmosphere { effect, .. } => assert_eq!(effect, eff),
+                _ => panic!("expected Atmosphere"),
+            }
+        }
+
+        // 验证 0ms 离线直出也能精准命中核心电影主角与对应着色器
+        let v_vase = compose_offline_lyric_visual(0, "素胚勾勒出青花笔锋浓转淡", None).expect("vase");
+        assert_eq!(v_vase.shader.as_deref(), Some("xuan_ink"));
+        let v_whale = compose_offline_lyric_visual(2, "大鱼在梦境的缝隙里游过", None).expect("whale");
+        assert_eq!(v_whale.shader.as_deref(), Some("ocean_caustics"));
+        let v_umbrella = compose_offline_lyric_visual(7, "但偏偏 雨渐渐 大到我看你不见", None).expect("umbrella");
+        assert_eq!(v_umbrella.shader.as_deref(), Some("rainy_noir"));
     }
 }

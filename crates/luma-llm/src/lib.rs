@@ -1517,9 +1517,16 @@ mod tests {
                 .iter()
                 .filter(|v| v.elements.iter().any(|e| matches!(e, luma_core::CanvasElement::HtmlScene { .. })))
                 .count();
+            let shaders_b = rec_b_guard
+                .scene
+                .lyric_visuals
+                .iter()
+                .filter(|v| v.shader.is_some())
+                .count();
             println!(
-                "[AB_MULTI ] 《{title}》 scenes={} html_scenes={} painters={}/{} planner={}ms ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt={} cached={} ({:.0}%) uncached={} out={}",
+                "[AB_MULTI ] 《{title}》 scenes={} shaders={} html_scenes={} painters={}/{} planner={}ms ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt={} cached={} ({:.0}%) uncached={} out={}",
                 rec_b_guard.scene.lyric_visuals.len(),
+                shaders_b,
                 html_b,
                 res_b.painters_ok,
                 res_b.painters_spawned,
@@ -1535,7 +1542,15 @@ mod tests {
                 res_b.usage.uncached_prompt_tokens(),
                 res_b.usage.completion_tokens,
             );
-            assert!(html_b >= 2, "Multi-Agent 应至少为 2 幕并行绘制定制 html_scene，实际 {html_b}");
+            assert!(
+                rec_b_guard.scene.lyric_visuals.len() >= 4,
+                "v9 导演应输出至少 4 幕贴词分镜，实际 {}",
+                rec_b_guard.scene.lyric_visuals.len()
+            );
+            assert!(
+                shaders_b >= 3,
+                "v9 导演应为至少 3 幕匹配 GPU 着色器世界，实际 {shaders_b}"
+            );
         }
     }
 }

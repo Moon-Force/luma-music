@@ -1158,11 +1158,18 @@ impl LumaApp {
                 if let Some(pal) = CURATED_PALETTES.get(idx) {
                     self.reconciler.scene.theme.palette.id = pal.id.into();
                     self.reconciler.scene.theme.surface_mode = pal.surface;
+                    for v in &mut self.reconciler.scene.lyric_visuals {
+                        v.palette_id = None;
+                    }
+                    if let Some(av) = &mut self.active_visual {
+                        av.palette_id = None;
+                    }
                     if pal.surface == SurfaceMode::Light {
                         if let Some(bg) = self.reconciler.scene.base_layers.first_mut() {
                             bg.layer_type = "ink_bleed".into();
                         }
                     }
+                    self.web_state_dirty = true;
                     self.set_toast(format!("预览色板: {}", pal.name));
                 }
             }
@@ -1586,13 +1593,32 @@ impl LumaApp {
 
     fn blend_palette_oklab(&mut self, dt: f32) {
         let spec = &self.reconciler.scene.theme.palette;
-        let base = find_palette(&spec.id).unwrap_or(&CURATED_PALETTES[0]);
+        // 逐幕动态 OKLab 色板过渡：当前歌词分镜指定了专属 `palette_id`（如晴天→暴雨→放晴）时自动丝滑变色！
+        let active_pal_id = self
+            .active_visual
+            .as_ref()
+            .and_then(|v| v.palette_id.as_deref())
+            .filter(|id| {
+                find_palette(id)
+                    .map(|p| {
+                        if self.prefer_light_surface() {
+                            p.surface == SurfaceMode::Light
+                        } else if self.config.user_surface_pref == "dark" {
+                            p.surface == SurfaceMode::Dark
+                        } else {
+                            true
+                        }
+                    })
+                    .unwrap_or(false)
+            })
+            .unwrap_or(&spec.id);
+        let base = find_palette(active_pal_id).unwrap_or(&CURATED_PALETTES[0]);
         let t_bg = adjust_oklab(base.bg, spec.lightness_shift * 0.4, 0.0, 1.0);
         let t_pri = adjust_oklab(base.primary, spec.lightness_shift, spec.temperature_shift, 1.0);
         let t_sec = adjust_oklab(base.secondary, spec.lightness_shift, spec.temperature_shift, 1.0);
         let t_acc = adjust_oklab(base.accent, 0.0, spec.temperature_shift * 0.5, spec.accent_chroma_scale);
 
-        let k = 1.0 - (-dt * 2.6).exp();
+        let k = 1.0 - (-dt * 2.4).exp();
         self.current_palette.id = base.id;
         self.current_palette.name = base.name;
         self.current_palette.surface = base.surface;
@@ -2253,7 +2279,17 @@ impl ApplicationHandler for LumaApp {
                 };
                 let desired_key = desired_vis
                     .as_ref()
-                    .map(|v| format!("{}:{}:{}:{}", v.from_llm, v.from_line, v.title, v.elements.len()))
+                    .map(|v| {
+                        format!(
+                            "{}:{}:{}:{}:{}:{}",
+                            v.from_llm,
+                            v.from_line,
+                            v.title,
+                            v.shader.as_deref().unwrap_or(""),
+                            v.palette_id.as_deref().unwrap_or(""),
+                            v.elements.len()
+                        )
+                    })
                     .unwrap_or_default();
                 if desired_key != self.visual_key {
                     self.visual_key = desired_key;
@@ -2268,7 +2304,17 @@ impl ApplicationHandler for LumaApp {
                 let active_key = self
                     .active_visual
                     .as_ref()
-                    .map(|v| format!("{}:{}:{}:{}", v.from_llm, v.from_line, v.title, v.elements.len()))
+                    .map(|v| {
+                        format!(
+                            "{}:{}:{}:{}:{}:{}",
+                            v.from_llm,
+                            v.from_line,
+                            v.title,
+                            v.shader.as_deref().unwrap_or(""),
+                            v.palette_id.as_deref().unwrap_or(""),
+                            v.elements.len()
+                        )
+                    })
                     .unwrap_or_default();
                 if active_key != self.visual_key {
                     self.visual_alpha = (self.visual_alpha - dt * 3.8).max(0.0);
@@ -2986,7 +3032,7 @@ fn director_worker(
                     config.user_surface_pref == "light",
                 );
                 let ctx = SanitizeContext::from_track(&analysis, &lyrics, max_particles);
-                // 自动路由：多段歌词真实曲目走“主导演 Planner + 4 路并发子画师”单波次流水线（全曲 4 大幕 100% 精绘覆盖）；单句灵感/纯音乐走单 Agent 零额外 RTT 快车道
+                // 自动路由：多段歌词真实曲目走“主导演 Planner + 按需并发子画师”流水线（5-8 幕 GPU 着色器 + 38 套精绘主角 + 罕见物象按需补绘）
                 let use_multi_agent =
                     lyrics.clean_lines_for_llm().len() >= 4 && custom_mood.is_none();
 
@@ -3000,7 +3046,7 @@ fn director_worker(
                         &cloud_cfg,
                         &user_prompt,
                         &lyrics,
-                        4,
+                        3,
                         active_lyric_hint,
                         is_stale,
                         |line| {
@@ -3025,7 +3071,7 @@ fn director_worker(
                     match multi {
                         Ok(mr) => {
                             let tag = format!(
-                                "multi(4w) planner={}ms painters={}/{}",
+                                "director-v9 planner={}ms painters={}/{}",
                                 mr.planner_ms, mr.painters_ok, mr.painters_spawned
                             );
                             (
@@ -3175,7 +3221,16 @@ fn director_worker(
                         ledger.record_failure();
                         ledger.save(&paths.ledger_file());
                         if !is_prefetch {
-                            let _ = tx.send(DirectorMsg::Toast(format!("云端回退本地规则: {err}")));
+                            let friendly = if err.contains("402") || err.contains("Insufficient Balance") {
+                                "云端余额不足，已无缝启用本地电影绘景引擎".to_string()
+                            } else if err.contains("401") || err.contains("Unauthorized") {
+                                "云端 API Key 无效，已启用本地电影绘景引擎".to_string()
+                            } else if err.contains("429") {
+                                "云端请求繁忙，已临时启用本地电影绘景引擎".to_string()
+                            } else {
+                                "云端连接波动，已无缝启用本地电影绘景引擎".to_string()
+                            };
+                            let _ = tx.send(DirectorMsg::Toast(friendly));
                         }
                     }
                 }
