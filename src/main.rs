@@ -29,14 +29,14 @@ use luma_core::{
 };
 use luma_llm::{
     check_github_latest_release, repair_ndjson_retry, run_local_llama_sidecar,
-    stream_ndjson_direct_cancellable, CloudDirectorConfig,
+    run_multi_agent_director, stream_ndjson_direct_cancellable, CloudDirectorConfig, StreamResult,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 use telemetry::Telemetry;
@@ -67,6 +67,7 @@ struct DirectTrackJob {
     api_key: Option<String>,
     max_particles: u32,
     is_prefetch: bool,
+    active_lyric_hint: usize,
 }
 
 enum DirectorJob {
@@ -909,6 +910,7 @@ impl LumaApp {
             api_key: self.api_key.clone(),
             max_particles: self.governor.tier.max_particles(),
             is_prefetch: false,
+            active_lyric_hint: 0,
         })));
         self.set_toast("AI 正在自由组合矢量原语并流式绘制...");
     }
@@ -939,6 +941,7 @@ impl LumaApp {
             api_key: self.api_key.clone(),
             max_particles: self.governor.tier.max_particles(),
             is_prefetch: true,
+            active_lyric_hint: 0,
         })));
     }
 
@@ -1461,6 +1464,16 @@ impl LumaApp {
                 if let Some(p) = self.pending_llm.take() {
                     if p.epoch == self.play_epoch {
                         if let Some(track) = self.queue.current().cloned() {
+                            let cur_pos = self
+                                .audio
+                                .as_ref()
+                                .map(|a| a.shared.audible_time_ms())
+                                .unwrap_or(0);
+                            let active_hint = self
+                                .current_lyrics
+                                .query(cur_pos, self.config.lyric_offset_ms)
+                                .0
+                                .unwrap_or(0);
                             let _ = self.dir_tx.send(DirectorJob::DirectTrack(Box::new(
                                 DirectTrackJob {
                                     epoch: p.epoch,
@@ -1474,6 +1487,7 @@ impl LumaApp {
                                     api_key: self.api_key.clone(),
                                     max_particles: self.governor.tier.max_particles(),
                                     is_prefetch: false,
+                                    active_lyric_hint: active_hint,
                                 },
                             )));
                         }
@@ -2760,6 +2774,7 @@ fn director_worker(
                     api_key,
                     max_particles,
                     is_prefetch,
+                    active_lyric_hint,
                 } = *job_box;
                 let is_stale = || {
                     !is_prefetch
@@ -2970,16 +2985,79 @@ fn director_worker(
                     config.user_surface_pref == "light",
                 );
                 let ctx = SanitizeContext::from_track(&analysis, &lyrics, max_particles);
-                let mut local_rec = SceneReconciler::new(baseline);
+                // 自动路由：多段歌词真实曲目走“主导演 Planner + 3 路并发子画师”流水线；单句灵感/纯音乐走单 Agent 零额外 RTT 快车道
+                let use_multi_agent =
+                    lyrics.clean_lines_for_llm().len() >= 4 && custom_mood.is_none();
 
-                let res = stream_ndjson_direct_cancellable(&cloud_cfg, &user_prompt, is_stale, |line| {
-                    if local_rec.apply_ndjson_line(line, &ctx) && !is_prefetch && !is_stale() {
-                        let _ = tx.send(DirectorMsg::StreamLine {
-                            epoch,
-                            line: line.to_string(),
-                        });
+                let (res, mut local_rec, mode_tag): (
+                    Result<StreamResult, String>,
+                    SceneReconciler,
+                    String,
+                ) = if use_multi_agent {
+                    let rec_shared = Mutex::new(SceneReconciler::new(baseline));
+                    let multi = run_multi_agent_director(
+                        &cloud_cfg,
+                        &user_prompt,
+                        &lyrics,
+                        3,
+                        active_lyric_hint,
+                        is_stale,
+                        |line| {
+                            if is_stale() {
+                                return;
+                            }
+                            let accepted = rec_shared
+                                .lock()
+                                .map(|mut r| r.apply_ndjson_line(line, &ctx))
+                                .unwrap_or(false);
+                            if accepted && !is_prefetch && !is_stale() {
+                                let _ = tx.send(DirectorMsg::StreamLine {
+                                    epoch,
+                                    line: line.to_string(),
+                                });
+                            }
+                        },
+                    );
+                    let rec_out = rec_shared
+                        .into_inner()
+                        .unwrap_or_else(|e| e.into_inner());
+                    match multi {
+                        Ok(mr) => {
+                            let tag = format!(
+                                "multi(3w) planner={}ms painters={}/{}",
+                                mr.planner_ms, mr.painters_ok, mr.painters_spawned
+                            );
+                            (
+                                Ok(StreamResult {
+                                    usage: mr.usage,
+                                    raw_lines: mr.raw_lines,
+                                }),
+                                rec_out,
+                                tag,
+                            )
+                        }
+                        Err(e) => (Err(e), rec_out, "multi(err)".to_string()),
                     }
-                });
+                } else {
+                    let mut single_rec = SceneReconciler::new(baseline);
+                    let sres = stream_ndjson_direct_cancellable(
+                        &cloud_cfg,
+                        &user_prompt,
+                        is_stale,
+                        |line| {
+                            if single_rec.apply_ndjson_line(line, &ctx)
+                                && !is_prefetch
+                                && !is_stale()
+                            {
+                                let _ = tx.send(DirectorMsg::StreamLine {
+                                    epoch,
+                                    line: line.to_string(),
+                                });
+                            }
+                        },
+                    );
+                    (sres, single_rec, "single".to_string())
+                };
 
                 match res {
                     Ok(mut stream_res) => {
@@ -3031,7 +3109,8 @@ fn director_worker(
                                 .map(|v| v.title.as_str())
                                 .collect();
                             println!(
-                                "LUMA_LLM_OK model={} ops={} visuals={} titles={:?} ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt_tok={} cached_tok={} hit={:.0}% uncached_tok={} out_tok={}",
+                                "LUMA_LLM_OK mode={} model={} ops={} visuals={} titles={:?} ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt_tok={} cached_tok={} hit={:.0}% uncached_tok={} out_tok={}",
+                                mode_tag,
                                 config.llm_model,
                                 local_rec.report.accepted_ops,
                                 vis_cnt,

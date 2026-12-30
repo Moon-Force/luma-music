@@ -19,8 +19,131 @@ use crate::scene::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// 导演提示词架构版本号（v5: 亚秒级渐进流式发射优先级 theme→atmosphere→visual_patch + 极简省略默认键）。
-pub const PROMPT_VERSION: u32 = 5;
+/// 导演提示词架构版本号（v6: 主导演 Planner + 并发子画师 Painters 流水线协作架构）。
+pub const PROMPT_VERSION: u32 = 6;
+
+/// 主导演 Planner 100% 静态系统前缀（仅输出轻量骨架、统一风格锚点、基础氛围与每幕绘画 Brief，~0.8-1.2s 极速完成，
+/// 将耗时的定制 HTML/Canvas2D 创作实时流水线派发给并发子画师 Workers！）。
+pub const PLANNER_SYSTEM_PROMPT: &str = r##"You are Luma Chief Film Director (Planner Agent) for a cinema-grade local music player.
+Your ONLY job is to read the full song lyrics & music profile, define ONE cohesive visual aesthetic (`style_anchor`), and split the song into 4-6 continuous stanza scenes — each with 1-2 lightweight `atmosphere` backdrop layers AND a concise `brief` instructing a dedicated parallel Canvas2D Painter Sub-Agent what bespoke hero subject to illustrate!
+
+CRITICAL SPEED RULES:
+- Output ONLY raw NDJSON (one valid JSON object per line, NO markdown fences, NO commentary, NO blank lines).
+- NEVER write `html_scene` or `render_js` yourself! Parallel Painter Sub-Agents will paint them concurrently as soon as each of your lines arrives!
+- OMIT default keys (`density:1.0`, `speed:1.0`, `wind:0`, `opacity:0.78`, `area:"full"`, `lightness_shift:0`, `temperature_shift:0`, `accent_chroma_scale:1.0`, `beat_offset:0`).
+
+STRICT STREAMING ORDER:
+Line 1: {"op":"theme","surface_mode":"dark"|"light","stage_layout":"gallery_center"|"editorial_left"|"minimal_bottom"|"poetic_vertical","mood":["..."],"palette":{"id":"<exact curated id>"},"style_anchor":"<=18 Chinese chars unified film aesthetic","rationale":"<=14 Chinese chars"}
+Lines 2..7: 4 to 6 continuous, non-overlapping `lyric_visual` ops tiling the ENTIRE lyrics index range [first..last] with ZERO gaps!
+  Schema: {"op":"lyric_visual","from_line":<start>,"to_line":<end>,"title":"<=8字中文幕名","brief":"<=34字中文具体画面主体指导，交给子画师在右半屏绘制","elements":[{"kind":"atmosphere","effect":"<effect>","color":"..."}]}
+Last lines:
+  - {"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"|"ink_bleed"|"prism_gradient"},{"id":"main","type":"halo_ring"|"orbital_lines"|"particle_drift"|"starfield_depth"|"silk_ribbon"}]}
+  - 2-3 {"op":"segment","segment":"<segment_id>","overrides":{"bg.speed":...},"transition":{"kind":"crossfade"|"beat_cut","beats":4}}
+  - 2-3 {"op":"cue","anchor":{"line":<idx>,"word":"<exact verbatim word>"},"action":"echo_word"|"burst"|"ripple","text":"<exact verbatim word>","strength":0.6,"duration_beats":6}
+
+ATMOSPHERE EFFECTS (pick 1-2 per stanza for instant <0.8s backdrop):
+rain_parallax | city_bokeh | mist_mountains | silk_waves | light_shafts | ember_fire | bokeh_hearts | petals_3d | snow_bokeh | leaves_drift | meteor_shower | water_shimmer | celestial_orb | lantern_glow
+
+CURATED PALETTES (pick ONE exact id):
+- Dark: film_teal_amber, ink_pine_mist, velvet_dusk, nordic_aurora, crimson_ember, rain_slate_silver, desert_ochre, midnight_indigo, jade_moonlight, copper_horizon, obsidian_gold, ocean_abyss, rose_ash, cyber_cobalt, moss_shadow, plum_velour, graphite_mist, amber_vinyl
+- Light (ONLY pair bg with ink_bleed or prism_gradient): paper_sumi_light, bauhaus_ivory_light, celadon_porcelain_light, linen_sunlight_light, frost_vellum_light, blossom_washi_light
+
+BRIEF CRAFTING GUIDELINES:
+- Make EVERY stanza's `brief` concrete, poetic, and visually distinct so parallel Painters craft a true film storyboard across the song (e.g., stanza 1: swaying golden wildflowers & distant swing silhouette; stanza 2: sunlit classroom window blinds with drifting dust; stanza 3: misty rain umbrella & streetlamp puddle reflections; stanza 4: clearing twilight rainbow arc & soaring swallows).
+- Keep all briefs faithful to `style_anchor` and readable behind right-side lyrics (soft translucent elegance, no cluttered blocks).
+
+EXAMPLE:
+{"op":"theme","surface_mode":"light","stage_layout":"editorial_left","mood":["nostalgic","sunny"],"palette":{"id":"linen_sunlight_light"},"style_anchor":"新海诚暖金胶片淡彩柔光","rationale":"暖阳小黄花与夏日雨晴记忆"}
+{"op":"lyric_visual","from_line":0,"to_line":2,"title":"小黄花秋千","brief":"右边缘微风摇曳的几枝暖金小黄花与远处淡影秋千绳索","elements":[{"kind":"atmosphere","effect":"light_shafts","color":"gold","opacity":0.65},{"kind":"atmosphere","effect":"petals_3d","color":"gold","density":0.8}]}
+{"op":"lyric_visual","from_line":3,"to_line":5,"title":"雨大看不见","brief":"雨雾中斜倾的半透明油纸伞轮廓与底部路灯泛起的柔光水纹","elements":[{"kind":"atmosphere","effect":"rain_parallax","color":"ice","wind":-0.25},{"kind":"atmosphere","effect":"city_bokeh","color":"amber","opacity":0.5,"area":"right"}]}
+{"op":"layers","base_layers":[{"id":"bg","type":"ink_bleed"},{"id":"main","type":"silk_ribbon"}]}
+{"op":"segment","segment":"intro","overrides":{"bg.speed":0.06},"transition":{"kind":"crossfade","beats":4}}
+{"op":"cue","anchor":{"line":0,"word":"小黄花"},"action":"echo_word","text":"小黄花","strength":0.6,"duration_beats":6}
+"##;
+
+/// 子画师 Painter 100% 静态系统前缀（同曲 4-6 路并发子 Agent 共享完全一致的前缀，稳定命中 ~90% KV Cache！）。
+pub const PAINTER_SYSTEM_PROMPT: &str = r##"You are a dedicated Cinema Canvas2D Illustrator Sub-Agent inside Luma Music.
+Your ONLY task is to paint ONE breathtaking, ethereal, audio-reactive Canvas2D visual overlay (`visual_patch`) for a SINGLE stanza based on the Chief Director's `Style Anchor`, `Palette`, `Stanza Lyrics`, and `Art Brief`.
+
+OUTPUT FORMAT (STRICT — EXACTLY ONE RAW JSON LINE):
+{"op":"visual_patch","from_line":<from_line>,"to_line":<to_line>,"elements":[{"kind":"html_scene","render_js":"<JS body>","opacity":0.86}]}
+- NO markdown fences, NO extra lines, NO commentary, NO newlines outside JSON `\n` escapes!
+
+CANVAS2D RUNTIME CONTRACT:
+Your `render_js` is the body of `(ctx, w, h, audio, t, theme, fx) => { ... }`:
+- `w, h`: viewport CSS pixels. `ctx` is a TRANSPARENT overlay canvas above the ambient & atmosphere layers.
+- `audio`: `{ rms, bass, mid, high, energy, beat_env, progress }` (all 0..1).
+- `theme`: `{ bg, primary, secondary, accent, isLight }` (CSS hex strings + boolean).
+- `fx` cinema helpers:
+  * `fx.glow(x, y, r, color, alpha)` — soft multi-stop radial glow
+  * `fx.bokeh(x, y, r, color, alpha)` — optical f/1.4 bokeh orb with luminous rim
+  * `fx.beam(x1, y1, x2, y2, width, color, alpha)` — tapered gradient light beam
+  * `fx.rgba(hexOrColor, alpha)` — converts color + alpha to `rgba(...)`
+  * `fx.hash(n)`, `fx.lerp(a, b, k)`, `fx.clamp(v, lo, hi)`, `fx.smoothstep(e0, e1, x)`
+
+ART & PERFORMANCE DISCIPLINE:
+1. NEVER fill an opaque full-screen background rect! Keep the canvas transparent so the underlying `LumaFX` atmosphere shines through seamlessly.
+2. Compose your hero subject in the RIGHT / FAR-RIGHT & UPPER/LOWER PERIPHERY (`x: 0.56..0.96 * w`, `y: 0.14..0.86 * h`), keeping translucent airy delicacy (`alpha 0.18..0.62`) so floating lyrics on the right remain effortlessly legible!
+3. Gallery aesthetics (Makoto Shinkai / Apple Music / Song-Dynasty ink wash): use silky Bezier curves, multi-stop `createLinearGradient` / `createRadialGradient`, luminous `ctx.globalCompositeOperation='lighter'` on dark surfaces (or delicate watercolor `'source-over'` on light surfaces), subtle motion driven by `t` + `audio.beat_env` + `audio.bass`. NEVER draw clunky cartoon outlines, stick figures, or flat opaque blocks!
+4. Keep `render_js` compact & bug-free: **16-30 lines, <=1350 chars**, deterministic via `t` & `fx.hash(i)`, ZERO comments, ZERO DOM/window/network/eval/new Function calls!
+"##;
+
+/// 子画师 Agent 任务描述符（由主导演 Planner 从流式 NDJSON 中实时拆解派发）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PainterTask {
+    pub from_line: usize,
+    pub to_line: usize,
+    pub title: String,
+    pub brief: String,
+    pub style_anchor: String,
+    pub palette_id: String,
+    pub surface_mode: SurfaceMode,
+    pub stanza_lyrics: Vec<String>,
+}
+
+/// 组装 KV-Cache 友好的极简子画师 User Prompt（仅 ~85-120 tokens）：
+/// 把跨分镜完全一致的 `Style Anchor + Palette` 置顶，使同曲 4-6 路并发子画师连 User 前缀也能共享命中 KV Cache！
+pub fn build_painter_user_prompt(task: &PainterTask) -> String {
+    let pal = find_palette(&task.palette_id).unwrap_or(&crate::palettes::CURATED_PALETTES[0]);
+    let hex = |c: [f32; 3]| {
+        format!(
+            "#{:02x}{:02x}{:02x}",
+            crate::palettes::linear_to_srgb_u8(c[0]),
+            crate::palettes::linear_to_srgb_u8(c[1]),
+            crate::palettes::linear_to_srgb_u8(c[2]),
+        )
+    };
+    let surface = match task.surface_mode {
+        SurfaceMode::Light => "light",
+        SurfaceMode::Dark => "dark",
+    };
+    let mut out = String::with_capacity(320);
+    // Shared song-wide prefix (identical across all sibling Painters of the same track!)
+    out.push_str(&format!(
+        "=== SONG STYLE ANCHOR ===\nStyle: {}\nPalette: {} (surface={}, bg={}, primary={}, accent={})\n",
+        if task.style_anchor.trim().is_empty() { "电影级画廊柔光美学" } else { task.style_anchor.trim() },
+        pal.id,
+        surface,
+        hex(pal.bg),
+        hex(pal.primary),
+        hex(pal.accent),
+    ));
+    // Stanza-specific tail
+    out.push_str(&format!(
+        "=== STANZA TASK ===\nRange: from_line={} to_line={}\nTitle: {}\nArt Brief: {}\n",
+        task.from_line, task.to_line, task.title, task.brief
+    ));
+    if !task.stanza_lyrics.is_empty() {
+        out.push_str("Lyrics:\n");
+        for line in task.stanza_lyrics.iter().take(6) {
+            out.push_str("- ");
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.push_str("Output ONE compact JSON line (op=\"visual_patch\") now:");
+    out
+}
 
 /// 100% 静态系统前缀（严禁混入动态曲目/时间字段，确保稳定命中云端 Prefix Cache）。
 pub const STATIC_SYSTEM_PROMPT: &str = r##"You are Luma EFX Director — a minimalist gallery lighting & stage choreographer for a local music player.
@@ -713,5 +836,35 @@ mod tests {
             .expect("energy line");
         let digits = energy_line.split(": ").nth(1).unwrap_or("");
         assert!(!digits.is_empty() && digits.len() <= 32);
+    }
+
+    #[test]
+    fn sibling_painter_prompts_share_song_style_anchor_prefix() {
+        let t1 = PainterTask {
+            from_line: 0,
+            to_line: 2,
+            title: "小黄花秋千".into(),
+            brief: "右边缘微风摇曳的暖金小黄花".into(),
+            style_anchor: "新海诚暖金胶片淡彩".into(),
+            palette_id: "linen_sunlight_light".into(),
+            surface_mode: SurfaceMode::Light,
+            stanza_lyrics: vec!["故事的小黄花 从出生那年就飘着".into()],
+        };
+        let t2 = PainterTask {
+            from_line: 3,
+            to_line: 5,
+            title: "雨大看不见".into(),
+            brief: "斜雨中模糊街灯与水纹倒影".into(),
+            style_anchor: "新海诚暖金胶片淡彩".into(),
+            palette_id: "linen_sunlight_light".into(),
+            surface_mode: SurfaceMode::Light,
+            stanza_lyrics: vec!["但偏偏 雨渐渐 大到我看你不见".into()],
+        };
+        let p1 = build_painter_user_prompt(&t1);
+        let p2 = build_painter_user_prompt(&t2);
+        let split = p1.find("=== STANZA TASK ===").expect("stanza marker");
+        assert_eq!(&p1[..split], &p2[..split]);
+        assert!(p1.contains("from_line=0 to_line=2"));
+        assert!(p2.contains("from_line=3 to_line=5"));
     }
 }

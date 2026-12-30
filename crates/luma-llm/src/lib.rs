@@ -3,14 +3,16 @@
 //! + 手动检查更新。
 
 use luma_core::{
-    AlbumTheme, SceneScript, SceneScriptLite, StageLayout, SurfaceMode, TrackAnalysis,
-    STATIC_SYSTEM_PROMPT,
+    build_painter_user_prompt, AlbumTheme, LyricsDoc, PainterTask, SceneScript, SceneScriptLite,
+    StageLayout, StreamOp, SurfaceMode, TrackAnalysis, PAINTER_SYSTEM_PROMPT,
+    PLANNER_SYSTEM_PROMPT, STATIC_SYSTEM_PROMPT,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -391,6 +393,259 @@ fn record_line_milestone(usage: &mut StreamUsage, line: &str, elapsed_ms: u64) {
     if usage.first_html_ms == 0 && line.contains("\"html_scene\"") {
         usage.first_html_ms = elapsed_ms;
     }
+}
+
+/// 多 Agent 导演协作结果（主导演 Planner + 并发子画师 Painters 全量汇总遥测）。
+#[derive(Debug, Clone)]
+pub struct MultiAgentResult {
+    pub usage: StreamUsage,
+    pub planner_ms: u64,
+    pub painters_spawned: usize,
+    pub painters_ok: usize,
+    pub raw_lines: Vec<String>,
+}
+
+/// 流水线主从 Multi-Agent 导演编排器：
+/// - 主导演（`PLANNER_SYSTEM_PROMPT`）读取全曲歌词，~0.8-1.2s 内流式输出统一色板、`style_anchor`
+///   与 4-6 幕轻量 `atmosphere` 氛围分镜 + `brief`；
+/// - 每到达一幕带 `brief` 的分镜，立即通过条件变量推入优先级队列唤醒 `max_painters`（默认 3）路并发子画师，
+///   子画师共享 `PAINTER_SYSTEM_PROMPT` + 同曲 `StyleAnchor` 前缀（高 KV Cache 命中率），并行精绘定制 `visual_patch`（HTML/Canvas2D）
+///   并实时回调 `on_line` 渐进淡入舞台；
+/// - 支持 `active_line_hint` 优先调度当前正在唱的分镜，以及 `is_cancelled` 毫秒级全员同时中断。
+pub fn run_multi_agent_director<F, C>(
+    cfg: &CloudDirectorConfig,
+    planner_user_prompt: &str,
+    lyrics: &LyricsDoc,
+    max_painters: usize,
+    active_line_hint: usize,
+    is_cancelled: C,
+    on_line: F,
+) -> Result<MultiAgentResult, String>
+where
+    F: Fn(&str) + Sync,
+    C: Fn() -> bool + Sync,
+{
+    let t_all = Instant::now();
+    let worker_count = max_painters.clamp(1, 4);
+
+    // 共享任务队列：(待绘分镜队列, Planner 是否已流式结束)
+    let queue_pair = (Mutex::new((VecDeque::<PainterTask>::new(), false)), Condvar::new());
+    let stats_mu = Mutex::new((StreamUsage::default(), 0usize /* spawned */, 0usize /* ok */, Vec::<String>::new()));
+
+    let mut planner_res: Result<StreamResult, String> = Err("planner未执行".into());
+    let mut planner_ms: u64 = 0;
+
+    std::thread::scope(|scope| {
+        // 1. 预先拉起 N 个并发子画师工作线程（等待 Condvar，0ms 响应 Planner 流式吐出的第一幕！）
+        for _w in 0..worker_count {
+            let qref = &queue_pair;
+            let sref = &stats_mu;
+            let cancel_ref = &is_cancelled;
+            let emit_ref = &on_line;
+            scope.spawn(move || {
+                loop {
+                    let next_task = {
+                        let Ok(mut guard) = qref.0.lock() else {
+                            return;
+                        };
+                        loop {
+                            if cancel_ref() {
+                                return;
+                            }
+                            if let Some(t) = guard.0.pop_front() {
+                                break Some(t);
+                            }
+                            if guard.1 {
+                                break None;
+                            }
+                            guard = match qref.1.wait_timeout(guard, Duration::from_millis(80)) {
+                                Ok((g, _)) => g,
+                                Err(_) => return,
+                            };
+                        }
+                    };
+                    let Some(task) = next_task else {
+                        break;
+                    };
+                    if cancel_ref() {
+                        break;
+                    }
+                    if let Ok(mut st) = sref.lock() {
+                        st.1 += 1;
+                    }
+
+                    let painter_user = build_painter_user_prompt(&task);
+                    let msgs = [
+                        ChatMessage::system(PAINTER_SYSTEM_PROMPT),
+                        ChatMessage::user(painter_user),
+                    ];
+                    let mut got_patch = false;
+                    let mut painter_lines = Vec::new();
+                    let p_res = stream_ndjson_messages_cancellable(
+                        cfg,
+                        &msgs,
+                        0.60,
+                        cancel_ref,
+                        |line| {
+                            if cancel_ref() {
+                                return;
+                            }
+                            if line.contains("\"visual_patch\"") || line.contains("\"html_scene\"") {
+                                got_patch = true;
+                                emit_ref(line);
+                                painter_lines.push(line.to_string());
+                            }
+                        },
+                    );
+
+                    if let Ok(pr) = p_res {
+                        let html_at = t_all.elapsed().as_millis() as u64;
+                        if let Ok(mut st) = sref.lock() {
+                            st.0.prompt_tokens += pr.usage.prompt_tokens;
+                            st.0.cached_tokens += pr.usage.cached_tokens;
+                            st.0.completion_tokens += pr.usage.completion_tokens;
+                            if got_patch {
+                                st.2 += 1;
+                                if st.0.first_html_ms == 0 {
+                                    st.0.first_html_ms = html_at;
+                                }
+                                st.3.extend(painter_lines);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+
+        // 2. 当前线程运行主导演 Planner 流式输出，边吐分镜边派发给并发子画师！
+        let planner_msgs = [
+            ChatMessage::system(PLANNER_SYSTEM_PROMPT),
+            ChatMessage::user(planner_user_prompt),
+        ];
+        let mut style_anchor = String::new();
+        let mut palette_id = "film_teal_amber".to_string();
+        let mut surface_mode = SurfaceMode::Dark;
+        let mut queued_count = 0usize;
+
+        planner_res = stream_ndjson_messages_cancellable(
+            cfg,
+            &planner_msgs,
+            0.55,
+            &is_cancelled,
+            |line| {
+                if is_cancelled() {
+                    return;
+                }
+                // 先立即回调主 UI（让首色板和基础 LumaFX 氛围 0ms 延迟上屏！）
+                on_line(line);
+
+                // 同时解析主导演指令：捕获统一风格锚点，并将每幕 brief 实时派发给子画师队列
+                if let Ok(op) = serde_json::from_str::<StreamOp>(line) {
+                    match op {
+                        StreamOp::Theme {
+                            surface_mode: sm,
+                            palette,
+                            style_anchor: sa,
+                            rationale,
+                            ..
+                        } => {
+                            palette_id = palette.id;
+                            if let Some(m) = sm {
+                                surface_mode = m;
+                            } else if let Some(p) = luma_core::find_palette(&palette_id) {
+                                surface_mode = p.surface;
+                            }
+                            style_anchor = if !sa.trim().is_empty() {
+                                sa
+                            } else {
+                                rationale
+                            };
+                        }
+                        StreamOp::LyricVisual {
+                            from_line,
+                            to_line,
+                            title,
+                            brief,
+                            ..
+                        } => {
+                            let clean_brief = brief.trim();
+                            if !clean_brief.is_empty() && queued_count < 6 {
+                                let end_line = to_line.unwrap_or(from_line + 1).max(from_line);
+                                let stanza_lyrics: Vec<String> = lyrics
+                                    .clean_lines_rich()
+                                    .into_iter()
+                                    .filter(|(idx, _, _, _)| *idx >= from_line && *idx <= end_line)
+                                    .map(|(_, _, txt, tr)| match tr {
+                                        Some(t) => format!("{txt} // {t}"),
+                                        None => txt.to_string(),
+                                    })
+                                    .take(6)
+                                    .collect();
+                                let task = PainterTask {
+                                    from_line,
+                                    to_line: end_line,
+                                    title,
+                                    brief: clean_brief.to_string(),
+                                    style_anchor: style_anchor.clone(),
+                                    palette_id: palette_id.clone(),
+                                    surface_mode,
+                                    stanza_lyrics,
+                                };
+                                let is_active_stanza =
+                                    from_line <= active_line_hint && active_line_hint <= end_line;
+                                if let Ok(mut guard) = queue_pair.0.lock() {
+                                    if is_active_stanza {
+                                        guard.0.push_front(task);
+                                    } else {
+                                        guard.0.push_back(task);
+                                    }
+                                    queued_count += 1;
+                                }
+                                queue_pair.1.notify_one();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            },
+        );
+        planner_ms = t_all.elapsed().as_millis() as u64;
+
+        // 通知所有子画师队列不再有新任务，等待已入队任务完成或被取消
+        if let Ok(mut guard) = queue_pair.0.lock() {
+            guard.1 = true;
+        }
+        queue_pair.1.notify_all();
+    });
+
+    let p_res = planner_res?;
+    let mut final_usage = p_res.usage;
+    let mut all_lines = p_res.raw_lines;
+    let mut painters_spawned = 0usize;
+    let mut painters_ok = 0usize;
+
+    if let Ok(st) = stats_mu.lock() {
+        final_usage.prompt_tokens += st.0.prompt_tokens;
+        final_usage.cached_tokens += st.0.cached_tokens;
+        final_usage.completion_tokens += st.0.completion_tokens;
+        if st.0.first_html_ms > 0
+            && (final_usage.first_html_ms == 0 || st.0.first_html_ms < final_usage.first_html_ms)
+        {
+            final_usage.first_html_ms = st.0.first_html_ms;
+        }
+        painters_spawned = st.1;
+        painters_ok = st.2;
+        all_lines.extend(st.3.iter().cloned());
+    }
+    final_usage.total_ms = t_all.elapsed().as_millis() as u64;
+
+    Ok(MultiAgentResult {
+        usage: final_usage,
+        planner_ms,
+        painters_spawned,
+        painters_ok,
+        raw_lines: all_lines,
+    })
 }
 
 /// 校验失败时的低温（0.1）多轮修复重试：
@@ -1109,5 +1364,176 @@ mod tests {
         );
         assert!(r2.usage.cached_tokens > r1.usage.cached_tokens, "same-song mood tweak should reuse lyrics KV prefix");
         assert!(r3.usage.cached_tokens >= r2.usage.cached_tokens, "multi-turn repair should reuse turn-1 KV prefix");
+    }
+
+    #[test]
+    #[ignore = "requires DEEPSEEK_API_KEY env var"]
+    fn live_deepseek_multi_agent_ab_benchmark() {
+        let key = std::env::var("DEEPSEEK_API_KEY").unwrap_or_default();
+        if key.is_empty() {
+            return;
+        }
+        let cfg = CloudDirectorConfig {
+            base_url: "https://api.deepseek.com/v1".into(),
+            api_key: key,
+            model: "deepseek-flash".into(),
+            disable_thinking: true,
+            timeout_secs: 25,
+        };
+        let songs = [
+            (
+                "晴天",
+                "周杰伦",
+                "Pop Ballad",
+                "\
+[00:10.20]故事的小黄花 从出生那年就飘着
+[00:16.40]童年的荡秋千 随记忆一直晃到现在
+[00:24.00]吹着前奏望着天空 我想起花瓣试着掉落
+[00:32.00]为你翘课的那一天 花落的那一天
+[00:40.00]教室的那一间 我怎么看不见
+[00:48.00]消失的下雨天 我好想再淋一遍
+[00:56.00]没想到失去的勇气我还留着
+[01:04.00]刮风这天 我试过握着你手
+[01:12.00]但偏偏 雨渐渐 大到我看你不见
+[01:20.00]还要多久 我才能在你身边
+[01:28.00]等到放晴的那天 也许我会比较好一点
+[01:36.00]从前从前 有个人爱你很久
+[01:44.00]但偏偏 风渐渐 把距离吹得好远
+[01:52.00]好不容易 又能再多爱一天
+[02:00.00]但故事的最后 你好像还是说了拜拜
+",
+            ),
+            (
+                "青花瓷",
+                "周杰伦",
+                "Chinese Traditional Pop",
+                "\
+[00:12.00]素胚勾勒出青花笔锋浓转淡
+[00:18.00]瓶身描绘的牡丹一如你初妆
+[00:24.00]冉冉檀香透过窗心事我了然
+[00:30.00]宣纸上走笔至此搁一半
+[00:38.00]天青色等烟雨 而我在等你
+[00:44.00]炊烟袅袅升起 隔江千万里
+[00:50.00]在瓶底书汉隶仿前朝的飘逸
+[00:56.00]就当我为遇见你伏笔
+[01:04.00]天青色等烟雨 而我在等你
+[01:10.00]月色被打捞起 晕开了结局
+[01:16.00]如传世的青花瓷自顾自美丽
+[01:22.00]你眼带笑意
+[01:30.00]色白花青的锦鲤跃然于碗底
+[01:36.00]临摹宋体落款时却惦记着你
+[01:42.00]帘外芭蕉惹骤雨门环惹铜绿
+[01:48.00]而我路过那江南小镇惹了你
+",
+            ),
+        ];
+
+        for (title, artist, genre, raw_lrc) in songs {
+            let lyrics = parse_lrc(raw_lrc, 180_000, &[]);
+            let ana = analyze_mono_pcm(title.into(), &vec![0.05; 11025 * 20], 11025, &[]);
+            let track = TrackEntry {
+                track_id: format!("ab-{title}"),
+                path: PathBuf::from(format!("{title}.flac")),
+                title: title.into(),
+                artist: artist.into(),
+                album: String::new(),
+                album_artist: None,
+                year: None,
+                genre: Some(genre.into()),
+                duration_ms: 180_000,
+                sample_rate: 44100,
+                channels: 2,
+                format_label: "FLAC".into(),
+                cue_start_ms: None,
+                cue_end_ms: None,
+                rg_track_gain_db: None,
+                rg_track_peak: None,
+                rg_album_gain_db: None,
+                rg_album_peak: None,
+            };
+            let prompt = luma_core::build_dynamic_user_prompt(
+                &track,
+                &ana,
+                &lyrics,
+                PrivacyMode::Full,
+                None,
+                None,
+                None,
+            );
+            let ctx = SanitizeContext::from_track(&ana, &lyrics, 4000);
+
+            // A: Single Agent
+            let base_a = luma_core::generate_local_rule_scene(&track, &ana, &lyrics, None, false);
+            let mut rec_a = SceneReconciler::new(base_a);
+            let res_a = stream_ndjson_direct(&cfg, &prompt, |line| {
+                rec_a.apply_ndjson_line(line, &ctx);
+            })
+            .expect("single agent");
+            let html_a = rec_a
+                .scene
+                .lyric_visuals
+                .iter()
+                .filter(|v| v.elements.iter().any(|e| matches!(e, luma_core::CanvasElement::HtmlScene { .. })))
+                .count();
+            println!(
+                "[AB_SINGLE] 《{title}》 scenes={} html_scenes={} ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt={} cached={} ({:.0}%) uncached={} out={}",
+                rec_a.scene.lyric_visuals.len(),
+                html_a,
+                res_a.usage.ttfb_ms,
+                res_a.usage.first_theme_ms,
+                res_a.usage.first_visual_ms,
+                res_a.usage.first_html_ms,
+                res_a.usage.total_ms,
+                res_a.usage.prompt_tokens,
+                res_a.usage.cached_tokens,
+                res_a.usage.cache_hit_pct(),
+                res_a.usage.uncached_prompt_tokens(),
+                res_a.usage.completion_tokens,
+            );
+
+            // B: Multi-Agent (Planner + 3 Concurrent Pipelined Painters)
+            let base_b = luma_core::generate_local_rule_scene(&track, &ana, &lyrics, None, false);
+            let rec_b = Mutex::new(SceneReconciler::new(base_b));
+            let res_b = run_multi_agent_director(
+                &cfg,
+                &prompt,
+                &lyrics,
+                3,
+                0,
+                || false,
+                |line| {
+                    if let Ok(mut r) = rec_b.lock() {
+                        r.apply_ndjson_line(line, &ctx);
+                    }
+                },
+            )
+            .expect("multi agent");
+            let rec_b_guard = rec_b.lock().expect("lock");
+            let html_b = rec_b_guard
+                .scene
+                .lyric_visuals
+                .iter()
+                .filter(|v| v.elements.iter().any(|e| matches!(e, luma_core::CanvasElement::HtmlScene { .. })))
+                .count();
+            println!(
+                "[AB_MULTI ] 《{title}》 scenes={} html_scenes={} painters={}/{} planner={}ms ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt={} cached={} ({:.0}%) uncached={} out={}",
+                rec_b_guard.scene.lyric_visuals.len(),
+                html_b,
+                res_b.painters_ok,
+                res_b.painters_spawned,
+                res_b.planner_ms,
+                res_b.usage.ttfb_ms,
+                res_b.usage.first_theme_ms,
+                res_b.usage.first_visual_ms,
+                res_b.usage.first_html_ms,
+                res_b.usage.total_ms,
+                res_b.usage.prompt_tokens,
+                res_b.usage.cached_tokens,
+                res_b.usage.cache_hit_pct(),
+                res_b.usage.uncached_prompt_tokens(),
+                res_b.usage.completion_tokens,
+            );
+            assert!(html_b >= 2, "Multi-Agent 应至少为 2 幕并行绘制定制 html_scene，实际 {html_b}");
+        }
     }
 }

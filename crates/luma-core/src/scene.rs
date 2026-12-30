@@ -233,6 +233,8 @@ pub enum StreamOp {
         palette: PaletteSpec,
         #[serde(default)]
         rationale: String,
+        #[serde(default)]
+        style_anchor: String,
     },
     Layers {
         base_layers: Vec<serde_json::Value>,
@@ -266,6 +268,8 @@ pub enum StreamOp {
         to_line: Option<usize>,
         #[serde(default)]
         title: String,
+        #[serde(default)]
+        brief: String,
         #[serde(default)]
         elements: Vec<CanvasElement>,
     },
@@ -721,6 +725,7 @@ impl SceneReconciler {
                 to_line,
                 title,
                 elements,
+                ..
             } => {
                 let clean_elems = sanitize_canvas_elements(elements, 0);
                 if clean_elems.is_empty() {
