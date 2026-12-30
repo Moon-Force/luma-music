@@ -84,6 +84,7 @@
     let currentScene = null;
     let prevScene = null;
     let fadeAlpha = 1;
+    let customFadeAlpha = 1;
     let lastFrameTs = performance.now();
 
     // Deterministic fast hash
@@ -248,6 +249,8 @@
     function compileScene(visual) {
       if (!visual || !Array.isArray(visual.elements)) return null;
       const compiled = {
+        from_line: visual.from_line ?? 0,
+        title: visual.title || '',
         elements: visual.elements,
         customFns: [],
         htmlChunks: [],
@@ -704,7 +707,7 @@
       for (const cf of compiled.customFns) {
         if (cf.failed) continue;
         cctx.save();
-        cctx.globalAlpha = clamp(cf.opacity * alphaMul, 0, 1);
+        cctx.globalAlpha = clamp(cf.opacity * alphaMul * customFadeAlpha, 0, 1);
         try {
           cf.fn(cctx, W, H, audio, t, themeObj, customFx);
         } catch (_err) {
@@ -731,6 +734,9 @@
       if (fadeAlpha < 1) {
         fadeAlpha = Math.min(1, fadeAlpha + dt / 0.85);
         if (fadeAlpha >= 1) prevScene = null;
+      }
+      if (customFadeAlpha < 1) {
+        customFadeAlpha = Math.min(1, customFadeAlpha + dt / 0.65);
       }
 
       paintAmbientBackdrop(tNow);
@@ -764,9 +770,26 @@
           palette = d.palette;
           applyThemeVars(palette);
         }
-        prevScene = currentScene;
-        currentScene = compileScene(d.visual);
-        fadeAlpha = prevScene ? 0 : 1;
+        const next = compileScene(d.visual);
+        const isIncrementalPatch =
+          currentScene &&
+          next &&
+          currentScene.from_line === next.from_line &&
+          currentScene.title === next.title &&
+          currentScene.customFns.length === 0 &&
+          next.customFns.length > 0;
+        if (isIncrementalPatch) {
+          // 流式渐进增强：保持底景氛围零闪烁继续流动，仅把新到达的 HTML/Canvas 主体平滑淡入！
+          currentScene = next;
+          prevScene = null;
+          fadeAlpha = 1;
+          customFadeAlpha = 0;
+        } else {
+          prevScene = currentScene;
+          currentScene = next;
+          fadeAlpha = prevScene ? 0 : 1;
+          customFadeAlpha = 1;
+        }
         mountHtmlChunks(currentScene);
       }
     });

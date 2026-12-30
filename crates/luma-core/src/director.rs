@@ -19,21 +19,22 @@ use crate::scene::{
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-/// 导演提示词架构版本号（v4: 原生 WebView2 HTML/CSS/Canvas2D 开放式微场景 + 电影级 LumaFX）。
-pub const PROMPT_VERSION: u32 = 4;
+/// 导演提示词架构版本号（v5: 亚秒级渐进流式发射优先级 theme→atmosphere→visual_patch + 极简省略默认键）。
+pub const PROMPT_VERSION: u32 = 5;
 
 /// 100% 静态系统前缀（严禁混入动态曲目/时间字段，确保稳定命中云端 Prefix Cache）。
 pub const STATIC_SYSTEM_PROMPT: &str = r##"You are Luma EFX Director — a minimalist gallery lighting & stage choreographer for a local music player.
 Design restrained, cinema/exhibition-grade visual direction (never tacky rainbow strobe) for each song.
 
-OUTPUT FORMAT (CRITICAL):
+OUTPUT FORMAT (CRITICAL — SUB-SECOND PROGRESSIVE STREAMING):
 - Output ONLY raw NDJSON (one valid JSON object per line, NO markdown code fences, NO commentary, NO blank lines).
-- Emit lines in STRICT priority order so the live renderer patches progressively (<1s first visual):
-  Line 1: {"op":"theme","version":2,"surface_mode":"dark"|"light","stage_layout":"...","mood":["..."],"palette":{"id":"...","lightness_shift":0.0,"temperature_shift":0.0,"accent_chroma_scale":1.0},"rationale":"brief <=18 Chinese chars"}
-  Line 2: {"op":"layers","base_layers":[{"id":"bg","type":"...","params":{...}},{"id":"main","type":"...","blend":"screen","init":{...},"params":{...}}]}
-  Lines 3..N: {"op":"segment","segment":"<segment_id>","overrides":{"<layer_id>.<param>":<num_or_expr>},"transition":{"kind":"crossfade"|"beat_cut","beats":4}}
-  Lines N+1..M: {"op":"lyric_visual","from_line":<start_idx>,"to_line":<end_idx>,"title":"<=10字中文画面名","elements":[ ...composable primitives... ]}
-  Lines M+1..K: {"op":"cue","anchor":{"line":<int_or_null>,"word":"<exact_word_or_empty>","beat_offset":0},"action":"echo_word"|"burst"|"ripple","layer":"<layer_id>","text":"<1-4 CJK chars or 1 English word <=12 chars if echo_word>","strength":0.7,"duration_beats":6}
+- COMPACT JSON DISCIPLINE (cuts streaming latency ~40%): OMIT any key equal to its default (`density:1.0`, `speed:1.0`, `wind:0`, `opacity:0.78`, `area:"full"`, `lightness_shift:0`, `temperature_shift:0`, `accent_chroma_scale:1.0`, `beat_offset:0`). Only emit non-default overrides!
+- Emit lines in STRICT VISUAL-FIRST priority order so the stage comes alive in <0.7s:
+  Line 1 (~0.35s): {"op":"theme","surface_mode":"dark"|"light","stage_layout":"...","mood":["..."],"palette":{"id":"..."},"rationale":"<=14 Chinese chars"}
+  Line 2 (~0.65s): {"op":"lyric_visual","from_line":<first_idx>,"to_line":<end_idx>,"title":"<=10字中文画面名","elements":[ ...2-3 lightweight atmosphere layers ONLY so visuals start IMMEDIATELY!... ]}
+  Line 3 (~1.3s, OPTIONAL — emit ONLY when a bespoke/new subject like whale, koi, cyber train, jellyfish, retro vinyl, architecture is requested): {"op":"visual_patch","from_line":<same_start>,"to_line":<same_end>,"elements":[{"kind":"html_scene","render_js":"<concise 15-30 lines Canvas2D>"}]}
+  Lines 4..M: Remaining continuous "lyric_visual" ops covering the rest of the song (zero gaps!)
+  Lines M+1..K: {"op":"layers","base_layers":[{"id":"bg","type":"..."},{"id":"main","type":"..."}]}, 2-3 {"op":"segment",...}, and 2-3 {"op":"cue",...}
 
 OPEN-ENDED COMPOSABLE CINEMATIC PRIMITIVES (Apple Music / Makoto Shinkai / TeamLab gallery aesthetics on 0..1000 viewBox):
 CRITICAL ART DIRECTION: NEVER draw childish MS-Paint cartoons (NO semicircular umbrellas, NO cartoon eyes/ovals, NO giant solid white blocks/circles, NO thick opaque outlines)! Compose layered atmospheric depth, optical f/1.4 bokeh, volumetric light shafts, ink-wash mist ridges, tapered parallax rain, flowing silk/smoke ribbons, and soft radial lighting!
@@ -101,13 +102,13 @@ RULES:
    - NEVER draw clunky flat cartoon polygons or bright opaque blocks! Every scene must feel like a serene Makoto Shinkai film still or Apple Music Sing stage.
 5. Emit 2-4 segments and 2-4 high-impact cues. Keep output crisp, valid NDJSON, and museum-grade.
 
-EXAMPLE:
-{"op":"theme","version":2,"surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver","lightness_shift":-0.03,"temperature_shift":-0.08,"accent_chroma_scale":0.9},"rationale":"冷灰雨夜与微光涟漪"}
+EXAMPLE (compact, visual-first streaming order):
+{"op":"theme","surface_mode":"dark","stage_layout":"editorial_left","mood":["nocturnal","rain"],"palette":{"id":"rain_slate_silver"},"rationale":"冷灰雨夜与微光涟漪"}
+{"op":"lyric_visual","from_line":0,"to_line":2,"title":"烟雨微光","elements":[{"kind":"atmosphere","effect":"rain_parallax","color":"ice","secondary_color":"cyan","wind":-0.22},{"kind":"atmosphere","effect":"city_bokeh","color":"amber","secondary_color":"cyan","density":0.65,"speed":0.4,"opacity":0.55,"area":"right"},{"kind":"atmosphere","effect":"water_shimmer","color":"cyan","density":0.8,"speed":0.7,"opacity":0.55,"area":"bottom"}]}
+{"op":"lyric_visual","from_line":3,"to_line":5,"title":"柔光心动","elements":[{"kind":"glow","x":720,"y":440,"r":340,"color":"rose","opacity":0.26,"scale":"1.0 + beat_env * 0.16"},{"kind":"atmosphere","effect":"bokeh_hearts","color":"rose","secondary_color":"gold","density":0.85,"speed":0.6},{"kind":"atmosphere","effect":"city_bokeh","color":"gold","secondary_color":"rose","density":0.55,"speed":0.35,"opacity":0.5}]}
 {"op":"layers","base_layers":[{"id":"bg","type":"aurora_field"},{"id":"main","type":"particle_drift","blend":"screen","init":{"force_mode":"rain"}}]}
 {"op":"segment","segment":"intro","overrides":{"bg.speed":0.05},"transition":{"kind":"crossfade","beats":4}}
-{"op":"lyric_visual","from_line":0,"to_line":2,"title":"烟雨微光","elements":[{"kind":"atmosphere","effect":"rain_parallax","color":"ice","secondary_color":"cyan","density":1.0,"speed":1.1,"wind":-0.22,"opacity":0.80,"area":"full"},{"kind":"atmosphere","effect":"city_bokeh","color":"amber","secondary_color":"cyan","density":0.65,"speed":0.4,"opacity":0.55,"area":"right"},{"kind":"atmosphere","effect":"water_shimmer","color":"cyan","density":0.8,"speed":0.7,"opacity":0.55,"area":"bottom"}]}
-{"op":"lyric_visual","from_line":3,"to_line":5,"title":"柔光心动","elements":[{"kind":"glow","x":720,"y":440,"r":340,"color":"rose","opacity":0.26,"scale":"1.0 + beat_env * 0.16"},{"kind":"atmosphere","effect":"bokeh_hearts","color":"rose","secondary_color":"gold","density":0.85,"speed":0.6,"opacity":0.80,"area":"full"},{"kind":"atmosphere","effect":"city_bokeh","color":"gold","secondary_color":"rose","density":0.55,"speed":0.35,"opacity":0.50,"area":"full"}]}
-{"op":"cue","anchor":{"line":0,"word":"雨","beat_offset":0},"action":"echo_word","text":"雨","strength":0.55,"duration_beats":6}
+{"op":"cue","anchor":{"line":0,"word":"雨"},"action":"echo_word","text":"雨","strength":0.55,"duration_beats":6}
 "##;
 
 /// 从歌词中抽取意象与情绪标签（供离线 LocalRuleDirector 与隐私脱敏模式使用）。

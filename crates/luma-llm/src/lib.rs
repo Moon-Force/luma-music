@@ -28,7 +28,15 @@ pub struct StreamUsage {
     pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub ttfb_ms: u64,
+    #[serde(default)]
+    pub first_theme_ms: u64,
+    #[serde(default)]
+    pub first_visual_ms: u64,
+    #[serde(default)]
+    pub first_html_ms: u64,
     pub total_ms: u64,
+    #[serde(default)]
+    pub cancelled: bool,
 }
 
 impl StreamUsage {
@@ -52,7 +60,17 @@ impl StreamUsage {
         if self.ttfb_ms == 0 {
             self.ttfb_ms = other.ttfb_ms;
         }
+        if self.first_theme_ms == 0 && other.first_theme_ms > 0 {
+            self.first_theme_ms = self.total_ms + other.first_theme_ms;
+        }
+        if self.first_visual_ms == 0 && other.first_visual_ms > 0 {
+            self.first_visual_ms = self.total_ms + other.first_visual_ms;
+        }
+        if self.first_html_ms == 0 && other.first_html_ms > 0 {
+            self.first_html_ms = self.total_ms + other.first_html_ms;
+        }
         self.total_ms += other.total_ms;
+        self.cancelled = other.cancelled;
     }
 }
 
@@ -137,7 +155,7 @@ pub fn build_repair_messages(
 }
 
 /// 流式调用 OpenAI 兼容接口（如 DeepSeek `deepseek-flash`），按 NDJSON 行实时回调 `on_line`，
-/// 实现 <1s 首包视觉生效；内置 HTTP Keep-Alive 复用与 429 `Retry-After` 退避。
+/// 实现 <0.7s 首层电影氛围生效；内置 HTTP Keep-Alive 复用与 429 `Retry-After` 退避。
 pub fn stream_ndjson_direct<F>(
     cfg: &CloudDirectorConfig,
     user_prompt: &str,
@@ -146,11 +164,25 @@ pub fn stream_ndjson_direct<F>(
 where
     F: FnMut(&str),
 {
+    stream_ndjson_direct_cancellable(cfg, user_prompt, || false, on_line)
+}
+
+/// 支持毫秒级中断取消的流式调用：一旦切歌或新灵感抢占，`is_cancelled()` 返回 `true` 立即掐断旧流。
+pub fn stream_ndjson_direct_cancellable<F, C>(
+    cfg: &CloudDirectorConfig,
+    user_prompt: &str,
+    is_cancelled: C,
+    on_line: F,
+) -> Result<StreamResult, String>
+where
+    F: FnMut(&str),
+    C: Fn() -> bool,
+{
     let messages = [
         ChatMessage::system(STATIC_SYSTEM_PROMPT),
         ChatMessage::user(user_prompt),
     ];
-    stream_ndjson_messages(cfg, &messages, 0.65, on_line)
+    stream_ndjson_messages_cancellable(cfg, &messages, 0.65, is_cancelled, on_line)
 }
 
 /// 底层多轮消息流式调用，支持自定义 `temperature`（用于低温 0.1 修复重试）并完整复用前缀 KV Cache。
@@ -158,11 +190,35 @@ pub fn stream_ndjson_messages<F>(
     cfg: &CloudDirectorConfig,
     messages: &[ChatMessage],
     temperature: f32,
-    mut on_line: F,
+    on_line: F,
 ) -> Result<StreamResult, String>
 where
     F: FnMut(&str),
 {
+    stream_ndjson_messages_cancellable(cfg, messages, temperature, || false, on_line)
+}
+
+/// 支持毫秒级中断取消与各阶段首帧耗时遥测（TTFB / theme / first_visual / first_html）的底层流式调用。
+pub fn stream_ndjson_messages_cancellable<F, C>(
+    cfg: &CloudDirectorConfig,
+    messages: &[ChatMessage],
+    temperature: f32,
+    is_cancelled: C,
+    mut on_line: F,
+) -> Result<StreamResult, String>
+where
+    F: FnMut(&str),
+    C: Fn() -> bool,
+{
+    if is_cancelled() {
+        return Ok(StreamResult {
+            usage: StreamUsage {
+                cancelled: true,
+                ..Default::default()
+            },
+            raw_lines: Vec::new(),
+        });
+    }
     if cfg.api_key.trim().is_empty() {
         return Err("未配置云端 API Key".to_string());
     }
@@ -234,11 +290,19 @@ where
     let mut saw_ttfb = false;
 
     loop {
+        if is_cancelled() {
+            usage.cancelled = true;
+            break;
+        }
         sse_line.clear();
         let n = reader
             .read_line(&mut sse_line)
             .map_err(|e| format!("读取 SSE 流失败: {e}"))?;
         if n == 0 {
+            break;
+        }
+        if is_cancelled() {
+            usage.cancelled = true;
             break;
         }
         let trimmed = sse_line.trim();
@@ -291,6 +355,8 @@ where
                     let one = ndjson_buf[..pos].trim().to_string();
                     ndjson_buf.drain(..=pos);
                     if !one.is_empty() && !one.starts_with("```") {
+                        let elapsed_ms = t_start.elapsed().as_millis() as u64;
+                        record_line_milestone(&mut usage, &one, elapsed_ms);
                         on_line(&one);
                         raw_lines.push(one);
                     }
@@ -299,14 +365,32 @@ where
         }
     }
 
-    let tail = ndjson_buf.trim().to_string();
-    if !tail.is_empty() && !tail.starts_with("```") {
-        on_line(&tail);
-        raw_lines.push(tail);
+    if !usage.cancelled {
+        let tail = ndjson_buf.trim().to_string();
+        if !tail.is_empty() && !tail.starts_with("```") {
+            let elapsed_ms = t_start.elapsed().as_millis() as u64;
+            record_line_milestone(&mut usage, &tail, elapsed_ms);
+            on_line(&tail);
+            raw_lines.push(tail);
+        }
     }
 
     usage.total_ms = t_start.elapsed().as_millis() as u64;
     Ok(StreamResult { usage, raw_lines })
+}
+
+fn record_line_milestone(usage: &mut StreamUsage, line: &str, elapsed_ms: u64) {
+    if usage.first_theme_ms == 0 && line.contains("\"op\":\"theme\"") {
+        usage.first_theme_ms = elapsed_ms;
+    }
+    if usage.first_visual_ms == 0
+        && (line.contains("\"op\":\"lyric_visual\"") || line.contains("\"op\":\"visual_patch\""))
+    {
+        usage.first_visual_ms = elapsed_ms;
+    }
+    if usage.first_html_ms == 0 && line.contains("\"html_scene\"") {
+        usage.first_html_ms = elapsed_ms;
+    }
 }
 
 /// 校验失败时的低温（0.1）多轮修复重试：
@@ -649,6 +733,7 @@ mod tests {
             completion_tokens: 120,
             ttfb_ms: 420,
             total_ms: 1100,
+            ..Default::default()
         };
         assert_eq!(u1.uncached_prompt_tokens(), 384);
         assert!((u1.cache_hit_pct() - 88.0).abs() < 0.05);
@@ -659,6 +744,7 @@ mod tests {
             completion_tokens: 450,
             ttfb_ms: 350,
             total_ms: 1400,
+            ..Default::default()
         };
         u1.accumulate(&u2);
         assert_eq!(u1.prompt_tokens, 6550);

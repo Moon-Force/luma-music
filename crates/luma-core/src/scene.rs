@@ -258,7 +258,7 @@ pub enum StreamOp {
         #[serde(default = "default_dur_beats")]
         duration_beats: u32,
     },
-    /// 开放式可组合视觉构图指令：LLM 用标准 SVG Path / 几何 / 自定义发射器 / 群组为任意歌词现场作画！
+    /// 开放式可组合视觉构图指令：LLM 用电影光影原语为当前歌词分镜现场作画。
     LyricVisual {
         #[serde(default)]
         from_line: usize,
@@ -266,6 +266,16 @@ pub enum StreamOp {
         to_line: Option<usize>,
         #[serde(default)]
         title: String,
+        #[serde(default)]
+        elements: Vec<CanvasElement>,
+    },
+    /// 渐进式流式增量补丁：把重型 `html_scene`（Canvas2D/SVG）作为独立后续行叠加到已呈现的氛围分镜上，
+    /// 让首层氛围在 ~0.6s 立即动起来，~1.3s 定制主体平滑淡入，彻底消除首帧阻塞！
+    VisualPatch {
+        #[serde(default)]
+        from_line: usize,
+        #[serde(default)]
+        to_line: Option<usize>,
         #[serde(default)]
         elements: Vec<CanvasElement>,
     },
@@ -744,6 +754,50 @@ impl SceneReconciler {
                 self.report.accepted_ops += 1;
                 true
             }
+            StreamOp::VisualPatch {
+                from_line,
+                to_line,
+                elements,
+            } => {
+                let clean_elems = sanitize_canvas_elements(elements, 0);
+                if clean_elems.is_empty() {
+                    self.report.dropped_ops += 1;
+                    self.report.notes.push("丢弃空的 visual_patch 补丁".into());
+                    return false;
+                }
+                let end_line = to_line.unwrap_or(from_line + 1).max(from_line);
+                let target_pos = self
+                    .scene
+                    .lyric_visuals
+                    .iter()
+                    .position(|v| v.from_line == from_line && v.to_line == end_line)
+                    .or_else(|| {
+                        self.scene
+                            .lyric_visuals
+                            .iter()
+                            .position(|v| v.from_line <= from_line && from_line <= v.to_line)
+                    })
+                    .or_else(|| self.scene.lyric_visuals.len().checked_sub(1));
+
+                if let Some(pos) = target_pos {
+                    let existing = &mut self.scene.lyric_visuals[pos];
+                    for el in clean_elems {
+                        if existing.elements.len() < 18 {
+                            existing.elements.push(el);
+                        }
+                    }
+                } else {
+                    self.scene.lyric_visuals.push(LyricVisualScene {
+                        from_line,
+                        to_line: end_line,
+                        title: "AI 定制画境".into(),
+                        elements: clean_elems,
+                        from_llm: true,
+                    });
+                }
+                self.report.accepted_ops += 1;
+                true
+            }
         }
     }
 
@@ -973,5 +1027,54 @@ mod tests {
             &ctx
         ));
         assert_eq!(rec.scene.cues.len(), 1);
+    }
+
+    #[test]
+    fn visual_patch_merges_html_scene_into_running_atmosphere_scene() {
+        let ana = crate::analyzer::analyze_mono_pcm("t".into(), &vec![0.02; 11025 * 4], 11025, &[]);
+        let lrc = crate::lyrics::parse_lrc("[00:01.00]深海发光水母\n", 10_000, &[]);
+        let track = crate::library::TrackEntry {
+            track_id: "t".into(),
+            path: std::path::PathBuf::from("t.flac"),
+            title: "t".into(),
+            artist: "a".into(),
+            album: String::new(),
+            album_artist: None,
+            year: None,
+            genre: None,
+            duration_ms: 10_000,
+            sample_rate: 44100,
+            channels: 2,
+            format_label: "FLAC".into(),
+            cue_start_ms: None,
+            cue_end_ms: None,
+            rg_track_gain_db: None,
+            rg_track_peak: None,
+            rg_album_gain_db: None,
+            rg_album_peak: None,
+        };
+        let base = crate::director::generate_local_rule_scene(&track, &ana, &lrc, None, false);
+        let ctx = SanitizeContext::from_track(&ana, &lrc, 3000);
+        let mut rec = SceneReconciler::new(base);
+
+        // Line 2: 轻量氛围先到达
+        assert!(rec.apply_ndjson_line(
+            r#"{"op":"lyric_visual","from_line":0,"to_line":999,"title":"深海水母","elements":[{"kind":"atmosphere","effect":"silk_waves","color":"cyan"}]}"#,
+            &ctx
+        ));
+        assert_eq!(rec.scene.lyric_visuals.len(), 1);
+        assert_eq!(rec.scene.lyric_visuals[0].elements.len(), 1);
+
+        // Line 3: 重型 html_scene 增量补丁到达，叠加而不是覆盖
+        assert!(rec.apply_ndjson_line(
+            r#"{"op":"visual_patch","from_line":0,"to_line":999,"elements":[{"kind":"html_scene","render_js":"fx.glow(w*0.7,h*0.5,140,theme.accent,0.4);"}]}"#,
+            &ctx
+        ));
+        assert_eq!(rec.scene.lyric_visuals.len(), 1);
+        assert_eq!(rec.scene.lyric_visuals[0].elements.len(), 2);
+        assert!(matches!(
+            rec.scene.lyric_visuals[0].elements[1],
+            crate::canvas::CanvasElement::HtmlScene { .. }
+        ));
     }
 }

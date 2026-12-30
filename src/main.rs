@@ -29,13 +29,13 @@ use luma_core::{
 };
 use luma_llm::{
     check_github_latest_release, repair_ndjson_retry, run_local_llama_sidecar,
-    stream_ndjson_direct, CloudDirectorConfig,
+    stream_ndjson_direct_cancellable, CloudDirectorConfig,
 };
 use std::collections::HashSet;
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -218,6 +218,8 @@ struct LumaApp {
     // Workers
     dir_tx: Sender<DirectorJob>,
     dir_rx: Receiver<DirectorMsg>,
+    prefetch_tx: Sender<DirectorJob>,
+    active_epoch: Arc<AtomicU64>,
     lib_tx: Sender<LibraryJob>,
     lib_rx: Receiver<LibraryMsg>,
 
@@ -308,14 +310,30 @@ impl LumaApp {
         let ledger = TokenLedger::load(&paths.ledger_file());
         let api_key = win32::load_api_key(&paths.secrets_file());
 
-        // 启动专职 LLM & Cache Worker（独立于扫盘，永不被曲库 I/O 饿死）
+        // 启动专职前景 LLM 导演 Worker（带原子代际抢占取消，绝不被下一曲预取堵塞）
         let (dir_tx, dir_job_rx) = unbounded::<DirectorJob>();
         let (dir_msg_tx, dir_rx) = unbounded::<DirectorMsg>();
+        let active_epoch = Arc::new(AtomicU64::new(0));
         let worker_cache = Arc::clone(&cache);
         let worker_paths = paths.clone();
+        let worker_epoch = Arc::clone(&active_epoch);
+        let fg_tx = dir_msg_tx.clone();
         let _ = thread::Builder::new()
-            .name("luma-llm-cache".into())
-            .spawn(move || director_worker(dir_job_rx, dir_msg_tx, worker_cache, worker_paths));
+            .name("luma-llm-fg".into())
+            .spawn(move || {
+                director_worker(dir_job_rx, fg_tx, worker_cache, worker_paths, Some(worker_epoch))
+            });
+
+        // 启动独立低优先级下一曲预取 Worker（永不阻塞前台切歌与按 I 自由创作）
+        let (prefetch_tx, prefetch_job_rx) = unbounded::<DirectorJob>();
+        let pre_cache = Arc::clone(&cache);
+        let pre_paths = paths.clone();
+        let _ = thread::Builder::new()
+            .name("luma-llm-prefetch".into())
+            .spawn(move || {
+                win32::set_current_thread_below_normal();
+                director_worker(prefetch_job_rx, dir_msg_tx, pre_cache, pre_paths, None)
+            });
 
         // 启动低优先级曲库扫描 Worker
         let (lib_tx, lib_job_rx) = unbounded::<LibraryJob>();
@@ -388,6 +406,8 @@ impl LumaApp {
             ui_dirty: true,
             dir_tx,
             dir_rx,
+            prefetch_tx,
+            active_epoch,
             lib_tx,
             lib_rx,
             queue,
@@ -713,6 +733,7 @@ impl LumaApp {
         };
         self.play_epoch += 1;
         let epoch = self.play_epoch;
+        self.active_epoch.store(epoch, Ordering::Release);
         self.fired_cues.clear();
         self.active_echo = None;
         self.cue_pulse = 0.0;
@@ -809,11 +830,11 @@ impl LumaApp {
         self.reconciler = SceneReconciler::new(baseline);
         self.ui_dirty = true;
 
-        // 4. 设置 1.5s 防抖（若用户手动点重编则立即触发，防止快速连切 10 首狂烧 Token）
+        // 4. 紧凑 450ms 防抖（手动重编或灵感输入 20ms 立即出发，既防快速连切烧 Token 又砍掉 1s+ 等待）
         let delay = if force_regenerate || custom_mood.is_some() {
             Duration::from_millis(20)
         } else {
-            Duration::from_millis(1500)
+            Duration::from_millis(450)
         };
         self.pending_llm = Some(PendingLlmDebounce {
             epoch,
@@ -847,6 +868,7 @@ impl LumaApp {
         // 内置合成器演示也可以直接实时调用 DeepSeek 画纸船/蓝鲸/摩天轮/任何画面！
         self.play_epoch += 1;
         let epoch = self.play_epoch;
+        self.active_epoch.store(epoch, Ordering::Release);
         let synth_track = TrackEntry {
             track_id: "synth-demo".into(),
             path: PathBuf::from("synth://nocturne-in-glass"),
@@ -905,8 +927,8 @@ impl LumaApp {
         if self.cache.load_best_scene(&next_tr.track_id, &lhash).is_some() {
             return;
         }
-        let _ = self.dir_tx.send(DirectorJob::DirectTrack(Box::new(DirectTrackJob {
-            epoch: 0, // 预取不绑定当前舞台 epoch
+        let _ = self.prefetch_tx.send(DirectorJob::DirectTrack(Box::new(DirectTrackJob {
+            epoch: 0, // 独立后台预取线程执行，绝不阻塞前台实时流
             track: next_tr,
             raw_lrc,
             lyrics,
@@ -1503,6 +1525,8 @@ impl LumaApp {
                         self.reconciler.apply_ndjson_line(&line, &ctx);
                     }));
                     self.ui_dirty = true;
+                    // 每到达一行流式指令（theme / lyric_visual / visual_patch）下一帧 16ms 内立即推入 WebView2！
+                    self.web_state_dirty = true;
                 }
                 DirectorMsg::StreamFinished { epoch, ledger, toast } => {
                     self.ledger = ledger;
@@ -2697,12 +2721,13 @@ impl ApplicationHandler for LumaApp {
     }
 }
 
-/// 专职 LLM & Cache 后台线程（支持两段式离线分析、专辑主题、流式 NDJSON、修复重试、本地 llama-server 边车与更新检查）。
+/// 专职 LLM & Cache 后台线程（支持非阻塞并行离线分析、原子代际取消、专辑主题、渐进流式 NDJSON 与低温修复重试）。
 fn director_worker(
     rx: Receiver<DirectorJob>,
     tx: Sender<DirectorMsg>,
     cache: Arc<CacheManager>,
     paths: AppPaths,
+    active_epoch: Option<Arc<AtomicU64>>,
 ) {
     let mut ledger = TokenLedger::load(&paths.ledger_file());
 
@@ -2736,7 +2761,17 @@ fn director_worker(
                     max_particles,
                     is_prefetch,
                 } = *job_box;
-                // 1. 离线两段式预分析（内置合成器虚拟轨跳过磁盘解码，普通曲目永久写入 analysis/<track_id>.bin）
+                let is_stale = || {
+                    !is_prefetch
+                        && active_epoch
+                            .as_ref()
+                            .map(|ae| ae.load(Ordering::Acquire) != epoch)
+                            .unwrap_or(false)
+                };
+                if is_stale() {
+                    continue;
+                }
+                // 1. 离线两段式预分析（前台新曲不再同步阻塞等待整曲 FLAC 解码：并行后台分析，LLM 流立刻起飞！）
                 let analysis = if track.track_id == "synth-demo" {
                     TrackAnalysis {
                         version: luma_core::ANALYZER_VERSION,
@@ -2756,7 +2791,7 @@ fn director_worker(
                     }
                 } else if let Some(cached) = cache.load_analysis(&track.track_id) {
                     cached
-                } else {
+                } else if is_prefetch {
                     let l_pairs: Vec<(u64, &str)> = lyrics
                         .clean_lines_for_llm()
                         .into_iter()
@@ -2768,6 +2803,52 @@ fn director_worker(
                             ana
                         }
                         Err(_) => continue,
+                    }
+                } else {
+                    // 前台未命中分析缓存：把耗时的整曲离线音频解码剥离到并行后台线程，LLM 零等待直接发出首包！
+                    let bg_track = track.clone();
+                    let bg_raw_lrc = raw_lrc.clone();
+                    let bg_lyrics = lyrics.clone();
+                    let bg_cache = Arc::clone(&cache);
+                    let bg_tx = tx.clone();
+                    let _ = thread::Builder::new()
+                        .name("luma-audio-ana".into())
+                        .spawn(move || {
+                            win32::set_current_thread_below_normal();
+                            let pairs: Vec<(u64, &str)> = bg_lyrics
+                                .clean_lines_for_llm()
+                                .into_iter()
+                                .map(|(_, ms, t)| (ms, t))
+                                .collect();
+                            if let Ok(ana) = analyze_track_offline(&bg_track, &pairs) {
+                                bg_cache.save_analysis(&ana);
+                                let refined = if !bg_raw_lrc.is_empty() && !bg_lyrics.has_word_timings {
+                                    parse_lrc(&bg_raw_lrc, ana.duration_ms, &ana.onset_times_ms)
+                                } else {
+                                    bg_lyrics
+                                };
+                                let _ = bg_tx.send(DirectorMsg::AnalysisReady {
+                                    epoch,
+                                    analysis: ana,
+                                    lyrics: refined,
+                                });
+                            }
+                        });
+                    TrackAnalysis {
+                        version: luma_core::ANALYZER_VERSION,
+                        track_id: track.track_id.clone(),
+                        duration_ms: track.duration_ms.max(120_000),
+                        bpm: 98.0,
+                        beat_confidence: 0.72,
+                        approx_lufs: -14.0,
+                        avg_centroid: 0.45,
+                        key_name: "C major".into(),
+                        key_major: 0.55,
+                        avg_chroma: [0.22; 12],
+                        energy_curve: vec![0.45; 24],
+                        beat_times_ms: vec![],
+                        onset_times_ms: vec![],
+                        segments: vec![],
                     }
                 };
 
@@ -2891,8 +2972,8 @@ fn director_worker(
                 let ctx = SanitizeContext::from_track(&analysis, &lyrics, max_particles);
                 let mut local_rec = SceneReconciler::new(baseline);
 
-                let res = stream_ndjson_direct(&cloud_cfg, &user_prompt, |line| {
-                    if local_rec.apply_ndjson_line(line, &ctx) && !is_prefetch {
+                let res = stream_ndjson_direct_cancellable(&cloud_cfg, &user_prompt, is_stale, |line| {
+                    if local_rec.apply_ndjson_line(line, &ctx) && !is_prefetch && !is_stale() {
                         let _ = tx.send(DirectorMsg::StreamLine {
                             epoch,
                             line: line.to_string(),
@@ -2902,6 +2983,10 @@ fn director_worker(
 
                 match res {
                     Ok(mut stream_res) => {
+                        if stream_res.usage.cancelled || is_stale() {
+                            // 已被新切歌或新灵感抢占中断，静默丢弃旧流，绝不计入失败或污染缓存
+                            continue;
+                        }
                         // 若首轮 0 条合法指令，自动触发一次低温（0.1）多轮 KV 前缀复用修复重试，并累加双轮 Token 账本
                         if local_rec.report.accepted_ops == 0 {
                             let err_notes = local_rec.report.notes.clone();
@@ -2946,11 +3031,15 @@ fn director_worker(
                                 .map(|v| v.title.as_str())
                                 .collect();
                             println!(
-                                "LUMA_LLM_OK model={} ops={} visuals={} titles={:?} ms={} prompt_tok={} cached_tok={} hit={:.0}% uncached_tok={} out_tok={}",
+                                "LUMA_LLM_OK model={} ops={} visuals={} titles={:?} ttfb={}ms theme={}ms first_vis={}ms html={}ms total={}ms prompt_tok={} cached_tok={} hit={:.0}% uncached_tok={} out_tok={}",
                                 config.llm_model,
                                 local_rec.report.accepted_ops,
                                 vis_cnt,
                                 vis_titles,
+                                stream_res.usage.ttfb_ms,
+                                stream_res.usage.first_theme_ms,
+                                stream_res.usage.first_visual_ms,
+                                stream_res.usage.first_html_ms,
                                 stream_res.usage.total_ms,
                                 stream_res.usage.prompt_tokens,
                                 stream_res.usage.cached_tokens,
@@ -2968,18 +3057,23 @@ fn director_worker(
                                     local_rec.scene,
                                 );
                             }
+                            let vis_ms = if stream_res.usage.first_visual_ms > 0 {
+                                stream_res.usage.first_visual_ms
+                            } else {
+                                stream_res.usage.total_ms
+                            };
                             let toast = if stream_res.usage.cached_tokens > 0 {
                                 format!(
-                                    "{} 实时构图就绪 ({} 场景 · {}ms · KV缓存 {:.0}%)",
+                                    "{} 流式就绪 (首帧 {}ms · {} 场景 · KV缓存 {:.0}%)",
                                     config.llm_model,
+                                    vis_ms,
                                     vis_cnt,
-                                    stream_res.usage.total_ms,
                                     stream_res.usage.cache_hit_pct()
                                 )
                             } else {
                                 format!(
-                                    "{} 实时构图就绪 ({} 场景 · {}ms)",
-                                    config.llm_model, vis_cnt, stream_res.usage.total_ms
+                                    "{} 流式就绪 (首帧 {}ms · {} 场景)",
+                                    config.llm_model, vis_ms, vis_cnt
                                 )
                             };
                             let _ = tx.send(DirectorMsg::StreamFinished {
